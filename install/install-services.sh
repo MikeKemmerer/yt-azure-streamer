@@ -140,6 +140,9 @@ systemctl start web-backend.service
 systemctl start caddy.service
 systemctl start caddy-auth-setup.timer
 systemctl start schedule-sync.timer
+if ! bash /opt/yt/install/setup-interstitials-mount.sh; then
+  echo "WARNING: Optional interstitial mount unavailable. Recordings are unaffected."
+fi
 
 # --- Deploy Automation Runbooks ---
 

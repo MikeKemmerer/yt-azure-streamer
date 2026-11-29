@@ -98,9 +98,13 @@ declare -A UNIT_MAP=(
   ["systemd/caddy-auth-setup.timer"]="/etc/systemd/system/caddy-auth-setup.timer"
   ["systemd/web-backend.service"]="/etc/systemd/system/web-backend.service"
   ["systemd/blobfuse2.mount"]="/etc/systemd/system/mnt-blobfuse2.mount"
+  ["systemd/mnt-interstitials.mount"]="/etc/systemd/system/mnt-interstitials.mount"
 )
 
 for src in "${!UNIT_MAP[@]}"; do
+  if [[ "$src" == systemd/mnt-interstitials.mount && ! -f /etc/systemd/system/mnt-interstitials.mount ]]; then
+    continue
+  fi
   if echo "$CHANGED" | grep -q "^${src}$"; then
     dest="${UNIT_MAP[$src]}"
     echo "Updating unit: $src → $dest"
@@ -130,6 +134,9 @@ fi
 # Same for blobfuse2 config
 if echo "$CHANGED" | grep -q "^blobfuse2/blobfuse2.yaml$"; then
   echo "NOTE: blobfuse2/blobfuse2.yaml template changed. Review /etc/yt/blobfuse2/blobfuse2.yaml manually if needed."
+fi
+if echo "$CHANGED" | grep -q "^blobfuse2/interstitials.yaml$"; then
+  echo "NOTE: Interstitial storage is optional. See the README for mounting its separate container."
 fi
 
 # --- Restart affected services ---

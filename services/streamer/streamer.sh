@@ -334,18 +334,11 @@ fi
 # scale=-2:N ensures width is divisible by 2 (required by libx264).
 SCALE_FILTER="scale=-2:'min(ih,${MAX_H})':force_original_aspect_ratio=decrease"
 
-# --- Stream loop ---
-INDEX=$START_INDEX
-mapfile -t CONTROL_PLAYBACK < <(playback_control init --index "$START_INDEX" --owner "$$" --video-dir "$VIDEO_DIR")
-if [[ ${#CONTROL_PLAYBACK[@]} -ne 3 ]]; then
-  echo "ERROR: Could not initialize playback controls"
-  exit 1
-fi
-while true; do
-  VIDEO="${CONTROL_PLAYBACK[0]}"
-  CURRENT_ORDINARY="${CONTROL_PLAYBACK[1]}"
-  INDEX="${CONTROL_PLAYBACK[2]}"
-  RESUME_SECONDS=$(playback_control offset)
+PREVIEW_LANDSCAPE="/opt/yt/web/frontend/stream-preview.jpg"
+PREVIEW_PORTRAIT="/opt/yt/web/frontend/stream-preview-portrait.jpg"
+NORMALIZE_AUDIO="loudnorm=I=-14:TP=-1:LRA=11,aresample=44100:async=1000:first_pts=0"
+
+prepare_recording() {
   BASENAME=$(basename "$VIDEO")
   TITLE="${BASENAME%.*}"  # filename without extension (default)
 
@@ -510,6 +503,7 @@ except: pass
   DURATION=$(ffprobe -v error -show_entries format=duration \
     -of csv=p=0 "$VIDEO" 2>/dev/null || echo "0")
   DURATION=${DURATION%%.*}  # truncate to integer seconds
+  [[ "$DURATION" =~ ^[0-9]+$ ]] || DURATION=0
 
   # Elapsed/duration time display (bottom right)
   if [[ "${DURATION:-0}" -gt 0 ]]; then
@@ -558,10 +552,6 @@ except: pass
     PORTRAIT_TITLE_OVERLAYS="${PORTRAIT_TITLE_OVERLAYS},drawtext=fontfile=${WM_FONT_SANS}:textfile=${PORT_UPNEXT_FILE}:reload=${OUTPUT_FPS}:fontsize=${PORT_FONT_TITLE}:fontcolor=white@0.85:shadowcolor=black@0.8:shadowx=2:shadowy=2:x=(w-tw)/2:y=${PORT_Y_TITLE}:alpha=${ALPHA_NEXT}"
   fi
 
-  # Build filter_complex: apply filters, split into stream + preview + optional portrait
-  PREVIEW_LANDSCAPE="/opt/yt/web/frontend/stream-preview.jpg"
-  PREVIEW_PORTRAIT="/opt/yt/web/frontend/stream-preview-portrait.jpg"
-
   # Common VF string (scale only — for portrait and pre-split in dual mode)
   COMMON_VF_STRING=""
   if [[ ${#SCALE_VF[@]} -gt 0 ]]; then
@@ -593,10 +583,11 @@ except: pass
     AUDIO_FILTER="[1:a]aresample=44100:async=1000:first_pts=0[audio]"
   else
     # Normalize audio loudness to -14 LUFS (YouTube standard) with -1 dBTP true peak
-    AUDIO_FILTER="[0:a:0]loudnorm=I=-14:TP=-1:LRA=11,aresample=44100:async=1000:first_pts=0[audio]"
+    AUDIO_FILTER="[0:a:0]${NORMALIZE_AUDIO}[audio]"
   fi
+}
 
-  # --- Determine which streams are active ---
+active_profiles() {
   STREAM_LANDSCAPE=false
   STREAM_PORTRAIT=false
   if [[ -f /run/streamer-active-landscape && -n "$LANDSCAPE_RTMP" ]]; then
@@ -614,6 +605,44 @@ except: pass
       STREAM_PORTRAIT=true
     fi
   fi
+  ACTIVE_PROFILES=()
+  if [[ "$STREAM_LANDSCAPE" == true ]]; then ACTIVE_PROFILES+=(landscape); fi
+  if [[ "$STREAM_PORTRAIT" == true ]]; then ACTIVE_PROFILES+=(portrait); fi
+}
+
+# --- Stream loop ---
+mapfile -t CONTROL_PLAYBACK < <(playback_control init --index "$START_INDEX" --owner "$$" --video-dir "$VIDEO_DIR")
+if [[ ${#CONTROL_PLAYBACK[@]} -ne 3 ]]; then
+  echo "ERROR: Could not initialize playback controls"
+  exit 1
+fi
+while true; do
+  VIDEO="${CONTROL_PLAYBACK[0]}"
+  CURRENT_ORDINARY="${CONTROL_PLAYBACK[1]}"
+  INDEX="${CONTROL_PLAYBACK[2]}"
+  CURRENT_INTERSTITIAL=false
+  INPUT_FLAGS=()
+  if [[ ${#CONTROL_PLAYBACK[@]} -eq 6 ]]; then
+    CURRENT_INTERSTITIAL=true
+    RESUME_SECONDS=0
+    DURATION="${CONTROL_PLAYBACK[5]}"
+    INPUT_FLAGS=(-xerror -protocol_whitelist file -f mov)
+    EXTRA_INPUTS=()
+    PORTRAIT_INPUT=0
+    if [[ -n "${CONTROL_PLAYBACK[4]}" ]]; then
+      EXTRA_INPUTS=(-re -protocol_whitelist file -f mov -i "${CONTROL_PLAYBACK[4]}")
+      PORTRAIT_INPUT=1
+    fi
+    CLIP_VIDEO="fps=${OUTPUT_FPS}:start_time=0,trim=duration=${DURATION},realtime"
+    CLIP_LAND="scale=-2:'min(ih,${LAND_MAX_H})':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1,${CLIP_VIDEO}"
+    CLIP_PORT="scale=${PORT_W}:${PORT_H}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=${PORT_W}:${PORT_H}:(ow-iw)/2:(oh-ih)/2,setsar=1,${CLIP_VIDEO}"
+    AUDIO_FILTER="[0:a:0]atrim=duration=${DURATION},${NORMALIZE_AUDIO}[audio]"
+    echo "  Interstitial: ${CONTROL_PLAYBACK[3]}"
+  else
+    active_profiles
+    RESUME_SECONDS=$(playback_control offset)
+    prepare_recording
+  fi
 
   echo "  Active streams: landscape=$STREAM_LANDSCAPE portrait=$STREAM_PORTRAIT"
 
@@ -629,7 +658,7 @@ except: pass
 import json, os, sys
 temporary = '$NOW_FILE.tmp'
 with open(temporary, 'w') as f:
-    json.dump({'file': sys.argv[1], 'startedAt': int(sys.argv[2]), 'duration': int(sys.argv[3]), 'offsetSeconds': float(sys.argv[4])}, f)
+    json.dump({'file': sys.argv[1], 'startedAt': int(sys.argv[2]), 'duration': float(sys.argv[3]), 'offsetSeconds': float(sys.argv[4])}, f)
 os.replace(temporary, '$NOW_FILE')
 " "$VIDEO" "$(date +%s)" "${DURATION:-0}" "$RESUME_SECONDS"
 
@@ -637,8 +666,15 @@ os.replace(temporary, '$NOW_FILE')
   OUTPUT_ARGS=()
 
   if [[ "$STREAM_LANDSCAPE" == true && "$STREAM_PORTRAIT" == true ]]; then
-    # Dual output: scale before split, watermark on landscape branch only
-    FILTER_COMPLEX="[0:v]${COMMON_VF_STRING}split=3[land_src][port_src][prev_land_src];\
+    if [[ "$CURRENT_INTERSTITIAL" == true ]]; then
+      FILTER_COMPLEX="[0:v]${CLIP_LAND},split=2[land][prev_land_src];\
+[prev_land_src]fps=${PREVIEW_FPS},scale=640:-2[preview_land];\
+[${PORTRAIT_INPUT}:v]${CLIP_PORT},split=2[portrait][prev_port_src];\
+[prev_port_src]fps=${PREVIEW_FPS},scale=-2:480[preview_port];\
+${AUDIO_FILTER};[audio]asplit=2[audio_land][audio_port]"
+    else
+      # Dual output: scale before split, watermark on landscape branch only
+      FILTER_COMPLEX="[0:v]${COMMON_VF_STRING}split=3[land_src][port_src][prev_land_src];\
 [land_src]${LANDSCAPE_WM_CHAIN}[land];\
 [prev_land_src]fps=${PREVIEW_FPS},scale=640:-2[preview_land];\
 [port_src]scale=${PORT_W}:-2:force_original_aspect_ratio=decrease,pad=${PORT_W}:${PORT_H}:(ow-iw)/2:${PORT_PAD_Y}:black${PORTRAIT_BRANDING}${PORTRAIT_TITLE_OVERLAYS}${PORTRAIT_HUD},\
@@ -646,6 +682,7 @@ split=2[portrait][prev_port_src];\
 [prev_port_src]fps=${PREVIEW_FPS},scale=-2:480[preview_port];\
 ${AUDIO_FILTER};\
 [audio]asplit=2[audio_land][audio_port]"
+    fi
     OUTPUT_ARGS+=(
       -map "[land]" -map "[audio_land]"
       -c:v libx264 -preset veryfast -r "$OUTPUT_FPS" -fps_mode cfr
@@ -669,7 +706,9 @@ ${AUDIO_FILTER};\
   elif [[ "$STREAM_LANDSCAPE" == true ]]; then
     # Landscape only (original behavior)
     rm -f "$PREVIEW_PORTRAIT"
-    FILTER_COMPLEX="[0:v]${LANDSCAPE_VF_STRING}split=2[stream][prev];[prev]fps=${PREVIEW_FPS},scale=640:-2[preview];${AUDIO_FILTER}"
+    LAND_FILTER="${LANDSCAPE_VF_STRING:-}"
+    if [[ "$CURRENT_INTERSTITIAL" == true ]]; then LAND_FILTER="${CLIP_LAND},"; fi
+    FILTER_COMPLEX="[0:v]${LAND_FILTER}split=2[stream][prev];[prev]fps=${PREVIEW_FPS},scale=640:-2[preview];${AUDIO_FILTER}"
     OUTPUT_ARGS+=(
       -map "[stream]" -map "[audio]"
       -c:v libx264 -preset veryfast -r "$OUTPUT_FPS" -fps_mode cfr
@@ -684,8 +723,12 @@ ${AUDIO_FILTER};\
   elif [[ "$STREAM_PORTRAIT" == true ]]; then
     # Portrait only (no landscape watermark — portrait has its own overlays)
     rm -f "$PREVIEW_LANDSCAPE"
-    FILTER_COMPLEX="[0:v]${COMMON_VF_STRING}\
-scale=${PORT_W}:-2:force_original_aspect_ratio=decrease,pad=${PORT_W}:${PORT_H}:(ow-iw)/2:${PORT_PAD_Y}:black${PORTRAIT_BRANDING}${PORTRAIT_TITLE_OVERLAYS}${PORTRAIT_HUD},\
+    if [[ "$CURRENT_INTERSTITIAL" == true ]]; then
+      PORT_FILTER="$CLIP_PORT"
+    else
+      PORT_FILTER="${COMMON_VF_STRING}scale=${PORT_W}:-2:force_original_aspect_ratio=decrease,pad=${PORT_W}:${PORT_H}:(ow-iw)/2:${PORT_PAD_Y}:black${PORTRAIT_BRANDING}${PORTRAIT_TITLE_OVERLAYS}${PORTRAIT_HUD}"
+    fi
+    FILTER_COMPLEX="[0:v]${PORT_FILTER},\
 split=2[portrait][prev_port];\
 [prev_port]fps=${PREVIEW_FPS},scale=-2:480[preview];\
 ${AUDIO_FILTER}"
@@ -723,7 +766,7 @@ ${AUDIO_FILTER}"
     fi
   fi
   set +e
-  ffmpeg -y -re -ss "${RESUME_SECONDS:-0}" -i "$VIDEO" "${EXTRA_INPUTS[@]}" \
+  ffmpeg -y "${INPUT_FLAGS[@]}" -re -ss "${RESUME_SECONDS:-0}" -i "$VIDEO" "${EXTRA_INPUTS[@]}" \
     "${PROGRESS_ARGS[@]}" \
     -filter_complex "$FILTER_COMPLEX" \
     "${OUTPUT_ARGS[@]}" </dev/null &
@@ -771,6 +814,8 @@ ${AUDIO_FILTER}"
 
   if [[ "$SKIPPED" == true ]]; then
     echo "  Skip requested — advancing to the next video"
+  elif [[ $FFMPEG_STATUS -ne 0 && "${CURRENT_INTERSTITIAL:-false}" == true ]]; then
+    echo "  WARNING: Interstitial failed; resuming the recording queue"
   elif [[ $FFMPEG_STATUS -ne 0 ]]; then
     if [[ ! -f "$STOP_SIGNAL" && ! -f "$RESTART_SIGNAL" ]]; then
       echo "  ERROR: ffmpeg exited with status $FFMPEG_STATUS — retrying the same video in 10 seconds"
@@ -779,8 +824,12 @@ ${AUDIO_FILTER}"
     fi
     echo "  ERROR: ffmpeg exited with status $FFMPEG_STATUS — handling pending stop/restart"
   fi
+  BOUNDARY_ARGS=()
+  if [[ "$SKIPPED" == false && $FFMPEG_STATUS -eq 0 ]]; then
+    BOUNDARY_ARGS=(--completed)
+  fi
   if [[ "${CONTROL_ENABLED:-false}" == true && ( "$SKIPPED" == true || $FFMPEG_STATUS -eq 0 ) ]]; then
-    playback_control complete
+    playback_control complete "${BOUNDARY_ARGS[@]}"
   fi
 
   # Failed playback must retain its bookmark so a restart retries the same video.
@@ -812,7 +861,8 @@ os.replace(temporary, '$STATE_FILE')
   fi
 
   # Adopt playlist changes only after the current video finishes.
-  mapfile -t CONTROL_PLAYBACK < <(playback_control next)
+  active_profiles
+  mapfile -t CONTROL_PLAYBACK < <(playback_control next "${BOUNDARY_ARGS[@]}" --profiles "${ACTIVE_PROFILES[@]}")
   if [[ "${CONTROL_PLAYBACK[0]:-}" == STOP ]]; then
     touch "$QUEUE_HOLD"
     rm -f "$MANUAL_OVERRIDE"
@@ -820,7 +870,7 @@ os.replace(temporary, '$STATE_FILE')
     systemctl stop --no-block streamer.service
     exit 0
   fi
-  if [[ ${#CONTROL_PLAYBACK[@]} -ne 3 ]]; then
+  if [[ ${#CONTROL_PLAYBACK[@]} -ne 3 && ${#CONTROL_PLAYBACK[@]} -ne 6 ]]; then
     echo "ERROR: Could not select the next video"
     exit 1
   fi

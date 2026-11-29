@@ -349,6 +349,43 @@ async function invokeRoute(handler, method, url, body) {
   return response;
 }
 
+async function testInterstitialSettings() {
+  const configFile = '/etc/yt/interstitials.json';
+  const files = new Map();
+  const available = [{ name: '01-canopy', profiles: ['landscape', 'portrait'] },
+    { name: '02-baptism-wide', profiles: ['portrait'] }];
+  let listingError = null;
+  const handler = loadBackend({
+    fs: {
+      readFileSync(file) { if (!files.has(file)) throw new Error('Missing'); return files.get(file); },
+      writeFileSync(file, content) { files.set(file, content); },
+      renameSync(source, dest) { files.set(dest, files.get(source)); files.delete(source); }
+    },
+    child_process: {
+      execFile(command, args, options, callback) {
+        assert.strictEqual(command, 'python3');
+        assert.deepStrictEqual(Array.from(args), ['/usr/local/bin/streamer-control.py', 'interstitial-library']);
+        assert(options.timeout > 0);
+        callback(listingError, JSON.stringify(available));
+      }
+    }
+  });
+  const get = () => invokeRoute(handler, 'GET', '/api/interstitials');
+  const save = body => invokeRoute(handler, 'PUT', '/api/interstitials', body);
+  assert.deepStrictEqual((await get()).body, { enabled: false, intervalMinutes: 60, clips: [], available });
+  const settings = { enabled: true, intervalMinutes: 45, clips: ['02-baptism-wide', '01-canopy'] };
+  assert.deepStrictEqual(await save(settings), { status: 200, body: settings });
+  assert.strictEqual(files.size, 1, 'Only the separate interstitial settings file should be written');
+  for (const invalid of [{ intervalMinutes: 0 }, { intervalMinutes: 1.5 }, { intervalMinutes: 1441 },
+    { enabled: 'true' }, { clips: [] }, { clips: ['../recordings'] }, { clips: ['a', 'a'] }]) {
+    assert.strictEqual((await save({ ...settings, ...invalid })).status, 400);
+    assert.deepStrictEqual(JSON.parse(files.get(configFile)), settings);
+  }
+  assert.deepStrictEqual((await get()).body, { ...settings, available });
+  listingError = new Error('Mount unavailable');
+  assert.deepStrictEqual((await get()).body, { ...settings, available: null });
+}
+
 async function testDeploymentVersion() {
   const fs = require('fs');
   const vm = require('vm');
@@ -960,6 +997,7 @@ async function testSharedEvents() {
 }
 
 (async () => {
+  await testInterstitialSettings();
   await testDeploymentVersion();
   await testSkipRoute(true, false);
   await testSkipRoute(false, false);

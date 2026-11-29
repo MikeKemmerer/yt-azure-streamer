@@ -7,6 +7,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 sys.dont_write_bytecode = True
@@ -189,6 +190,99 @@ class QueueTests(unittest.TestCase):
                 self.assertFalse(self.actor.resume_file.exists())
                 self.assertFalse(self.actor.checkpoint(sample))
                 self.assertFalse(self.actor.resume_file.exists())
+
+    def test_interstitial_gap_choice(self):
+        for remaining, duration, expected in (
+            (10, 21, True), (10, 19, False), (10, 20, False),
+            (10, 0, False), (0, 0, True), (-4, 25, True),
+        ):
+            with self.subTest(remaining=remaining, duration=duration):
+                self.assertEqual(control.interstitial_due(remaining, duration), expected)
+
+    def test_interstitial_rotation_preserves_order_and_restarts_cadence(self):
+        self.actor.interstitial_dir = self.media.parent / "interstitials"
+        control.atomic_json(self.actor.etc / "interstitials.json", {
+            "enabled": True, "intervalMinutes": 1, "clips": ["Second", "First"],
+        })
+
+        def duration(filename, deadline, profile=None):
+            return 3 if profile else 25
+
+        def boundary(elapsed, completed=True):
+            with patch.object(control.time, "monotonic", return_value=elapsed):
+                return self.actor.next(completed, ("landscape", "portrait"))
+
+        with patch.object(control, "probe_media", side_effect=duration):
+            with patch.object(control.time, "monotonic", return_value=0):
+                self.actor.launched(os.getpid())
+            sample = self.checkpoint()
+            self.actor.complete(True)
+            state = boundary(50)
+            self.assertEqual(state["current"]["interstitial"], "Second")
+            self.assertEqual(Path(state["current"]["secondInput"]).name, "Second-portrait.mp4")
+            self.assertEqual([item["file"] for item in state["upcoming"]], self.files[1:])
+            generation = self.actor.prepare()
+            self.assertEqual(self.actor.offset(), 0)
+            self.assertFalse(self.actor.checkpoint({**sample, "generation": generation}))
+            self.assertFalse(self.actor.resume_file.exists())
+            with patch.object(control.time, "monotonic", return_value=52):
+                self.actor.launched(os.getpid())
+                self.actor.complete(True)
+            self.assertEqual(boundary(55)["current"]["file"], self.files[1])
+            self.assertEqual(boundary(90)["current"]["file"], self.files[2])
+            state = boundary(110)
+            self.assertEqual(state["current"]["interstitial"], "First")
+            self.actor.complete(False)
+            self.assertEqual(boundary(111, completed=False)["current"]["file"], self.files[3])
+            state = boundary(116)
+            self.assertEqual(state["current"]["interstitial"], "Second")
+            self.assertEqual(state["upcoming"][0]["file"], self.files[0])
+
+        self.actor.init(0, os.getpid(), str(self.media))
+        with patch.object(control, "probe_media") as probe:
+            self.assertEqual(boundary(200)["current"]["file"], self.files[1])
+            probe.assert_not_called()
+
+    def test_interstitial_unavailable_and_explicit_empty_do_not_block_recordings(self):
+        control.atomic_json(self.actor.etc / "interstitials.json", {
+            "enabled": True, "intervalMinutes": 1, "clips": ["Unavailable", "Playable"],
+        })
+        self.state["interstitialAnchor"] = time.monotonic() - 70
+        self.actor.save(self.state)
+        with patch.object(control, "probe_media", side_effect=lambda file, *_: 5 if "Playable" in file else 0):
+            state = self.actor.next(True, ("portrait",))
+            self.assertEqual(Path(state["current"]["file"]).name, "Playable-portrait.mp4")
+            self.assertEqual(state["current"]["secondInput"], "")
+        self.assertEqual(self.actor.next(False, ("portrait",))["current"]["file"], self.files[1])
+        with patch.object(control, "probe_media", return_value=0):
+            self.assertEqual(self.actor.next(True, ("portrait",))["current"]["file"], self.files[2])
+        for operation, values in (("now", {"file": "D.mp4"}), ("replace", {"files": []})):
+            self.state = self.actor.init(0, os.getpid(), str(self.media))
+            self.state["interstitialAnchor"] = time.monotonic() - 70
+            self.apply(operation, **values)
+            self.actor.save(self.state)
+            with patch.object(control, "probe_media") as probe:
+                state = self.actor.next(True, ("portrait",))
+                if operation == "now":
+                    self.assertEqual(state["current"]["file"], self.files[3])
+                else:
+                    self.assertTrue(state["stopped"])
+                    self.assertTrue((self.actor.run / "streamer-queue-hold").exists())
+                probe.assert_not_called()
+
+    def test_interstitial_inventory_only_includes_named_regular_renditions(self):
+        directory = self.media.parent / "interstitials"
+        directory.mkdir()
+        for name in ("Welcome-landscape.mp4", "Welcome-portrait.mp4", "Only one-portrait.mp4",
+                     "not-paired.mp4", ".hidden-landscape.mp4", "partial-landscape.mp4.uploading"):
+            (directory / name).touch()
+        (directory / "folder-landscape.mp4").mkdir()
+        (directory / "link-portrait.mp4").symlink_to(self.files[0])
+        self.assertEqual(control.interstitial_library(directory), [
+            {"name": "Only one", "profiles": ["portrait"]},
+            {"name": "Welcome", "profiles": ["landscape", "portrait"]},
+        ])
+        self.assertIsNone(control.interstitial_library(directory, require_mount=True))
 
     def test_encoder_end_and_stale_samples_do_not_erase_restart_position(self):
         sample = self.checkpoint()

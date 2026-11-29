@@ -259,6 +259,23 @@ To manually trigger a schedule sync from the VM:
 sudo /usr/local/bin/schedule-sync.sh
 ```
 
+### Interstitials between recordings
+
+In **Stream settings > Interstitials**, add clips from the interstitials library, set their playback order with **Move up** / **Move down**, and enable the rotation. The default target is 60 minutes (1–1440 minutes configurable); the feature is off until enabled. A new streamer run starts a fresh interval with the first recording. After an interstitial completes, the next interval is measured from that interstitial's start.
+
+At a natural recording end, the player compares that gap with the predicted end of the next recording and picks the closer one. Ties and unknown durations wait until a later gap. Editing the settings takes effect at an eligible recording boundary without a restart. Interstitials do not cut recordings short, enter the saved playlist or replace a recording bookmark. Skips, Play Now, pending stop/restart and an explicitly emptied queue take precedence. An unavailable or failed clip does not stop the recordings.
+
+Store media in the **private `interstitials` Blob container**, not in `recordings`. Use matched filenames such as `welcome-landscape.mp4` and `welcome-portrait.mp4`. The files must have video in the named orientation, audio, and matching timing within half a second. Only active outputs need a rendition; with both outputs active the player uses each orientation's video and the landscape file's audio for both. The filename stem identifies the clip in the dashboard. Use 1–120 ASCII letters, numbers, spaces, dots, underscores or hyphens, starting with a letter or number.
+
+New Azure deployments provision the container and mount it read-only via BlobFuse2 at `/mnt/interstitials`, with a separate cache and the VM's managed identity. On an existing deployment, create the private `interstitials` container in the same storage account, then run:
+
+```bash
+sudo bash /opt/yt/install/setup-interstitials-mount.sh
+findmnt /mnt/interstitials
+```
+
+For an on-premises BlobFuse2 host, create `/etc/yt/blobfuse2/interstitials.yaml` from the repository's [interstitial mount template](blobfuse2/interstitials.yaml). Set the account name and use `mode: sas` with a separate container-scoped read/list `sas` value under `azstorage`. Keep the config root-owned and mode `0600`; do not reuse a recordings-only SAS. Run the same setup command above. A local host without Blob Storage can put the same files in a dedicated local `/mnt/interstitials` directory. This mount and its credentials are independent of recordings in either mode.
+
 ---
 
 ## YouTube-driven scheduling (on-prem only)
@@ -519,6 +536,7 @@ All endpoints are served under `/api/` and require authentication.
 | `POST` | `/api/stream-key` | Update YouTube stream key in Key Vault |
 | `GET` | `/api/settings` | Read max_resolution and shuffle from schedule.json |
 | `PUT` | `/api/settings` | Update max_resolution and shuffle |
+| `GET` / `PUT` | `/api/interstitials` | Read or save opt-in, target minutes and ordered interstitial clip IDs; GET includes available renditions |
 | `GET` | `/api/videos` | List videos with enabled/order from playlist config |
 | `PUT` | `/api/videos` | Save playlist config; `applyToLive: false` saves only (used by the UI); legacy callers can also request live application |
 | `GET` | `/api/health` | Systemd unit states for all services |

@@ -1,0 +1,14 @@
+[Unit]
+Description=BlobFuse2 Azure Blob Storage Mount for Interstitials
+After=network-online.target
+Wants=network-online.target
+
+[Mount]
+What=blobfuse2
+Where=/mnt/interstitials
+Type=fuse3
+Options=--config-file=/etc/yt/blobfuse2/interstitials.yaml,ro,_netdev,nofail
+TimeoutSec=15
+
+[Install]
+WantedBy=remote-fs.target

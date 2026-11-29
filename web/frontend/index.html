@@ -303,6 +303,34 @@
   </div>
 
   <!-- ── Playlist ───────────────────────────────────────────────── -->
+    <details class="management-disclosure section-disclosure" id="interstitial-settings">
+      <summary>Interstitials</summary>
+      <form id="interstitial-form">
+        <fieldset class="stream-fieldset" id="interstitial-fields" disabled>
+          <legend>Playback between recordings</legend>
+          <label class="checkbox-label" for="interstitial-enabled">
+            <input id="interstitial-enabled" type="checkbox" aria-describedby="interstitial-status">
+            Enable interstitials
+          </label>
+          <label for="interstitial-interval">Target interval (minutes)</label>
+          <input id="interstitial-interval" type="number" value="60" min="1" max="1440" step="1" required
+                 aria-describedby="interstitial-timing">
+          <p class="hint" id="interstitial-timing">Play at the closest gap between recordings. Timing starts fresh when the streamer starts.</p>
+          <label for="interstitial-available">Clips in the interstitials container</label>
+          <div class="interstitial-actions">
+            <select id="interstitial-available" aria-describedby="interstitial-library-status" disabled></select>
+            <button type="button" class="secondary" id="interstitial-add" disabled>Add clip</button>
+            <button type="button" class="secondary" id="interstitial-refresh">Refresh clips</button>
+          </div>
+          <p class="hint" id="interstitial-library-status" role="status">Loading clips&hellip;</p>
+          <h3 id="interstitial-order">Playback order</h3>
+          <p class="hint" id="interstitial-empty">Add clips to build the rotation.</p>
+          <ol id="interstitial-clips" aria-labelledby="interstitial-order"></ol>
+          <p class="status" id="interstitial-status" role="status"></p>
+          <button type="submit">Save interstitials</button>
+        </fieldset>
+      </form>
+    </details>
   <div class="card" id="playlist-card">
     <h2>Saved playlist</h2>
     <details class="management-disclosure">

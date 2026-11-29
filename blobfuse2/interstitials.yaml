@@ -1,0 +1,25 @@
+read-only: true
+
+logging:
+  type: syslog
+  level: LOG_WARNING
+
+components:
+  - libfuse
+  - file_cache
+  - attr_cache
+  - azstorage
+
+azstorage:
+  type: block
+  account-name: STORAGE_ACCOUNT
+  container: interstitials
+  mode: msi
+
+file_cache:
+  path: /mnt/interstitials_cache
+  max-size-mb: 512
+  timeout-sec: 120
+
+attr_cache:
+  timeout-sec: 120

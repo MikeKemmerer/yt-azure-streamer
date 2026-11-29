@@ -93,7 +93,7 @@ class ProgressTests(unittest.TestCase):
             prefix = next(
                 line.strip().split('"${EXTRA_INPUTS[@]}"')[0]
                 for line in source.splitlines()
-                if line.strip().startswith("ffmpeg -y -re ")
+                if line.strip().startswith('ffmpeg -y "${INPUT_FLAGS[@]}" -re ')
             )
             receiver = subprocess.Popen([
                 "python3", str(HELPER), "telemetry", "--generation", generation, *options
@@ -138,7 +138,7 @@ class ProgressTests(unittest.TestCase):
                 offset = restored["current"]["offsetSeconds"]
                 self.assertAlmostEqual(offset, checkpoint["position"] - 2, places=3)
                 audio_setup = source[source.index("  EXTRA_INPUTS=()"):
-                                     source.index("  # --- Determine which streams are active ---")]
+                                     source.index("\n}\n\nactive_profiles()")]
                 result = subprocess.run([
                     "bash", "-c", audio_setup + "\n" + prefix.replace(" -re ", " ", 1)
                     + ' "${EXTRA_INPUTS[@]}" -nostdin -hide_banner -loglevel error -progress pipe:1'

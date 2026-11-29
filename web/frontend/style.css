@@ -82,6 +82,12 @@ button:disabled, button:disabled:hover { background: var(--raised); color: var(-
 label { display: block; margin-bottom: var(--s2); font-size: var(--text-sm); }
 input[type="checkbox"] { accent-color: var(--accent); }
 .checkbox-label { display: flex; align-items: center; gap: var(--s2); }
+#interstitial-enabled { width: var(--s6); height: var(--s6); }
+.interstitial-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); }
+.interstitial-actions button { margin: 0; }
+#interstitial-clips { padding-inline-start: var(--s6); margin-block: var(--s2); }
+#interstitial-clips li { padding-block: var(--s2); overflow-wrap: anywhere; }
+#interstitial-interval { width: 12ch; }
 .output-selector { gap: var(--s2); margin: var(--s2) 0; }
 .output-option {
   position: relative; display: inline-flex; align-items: center; gap: var(--s2);

@@ -23,6 +23,7 @@ const PLAYLIST_FILE = '/etc/yt/playlist.txt';
 const STATE_FILE = '/etc/yt/playlist-state.json';
 const NOW_FILE = '/run/streamer-now.json';
 const RUNTIME_PLAYLIST_FILE = '/run/streamer-playlist.json';
+const INTERSTITIAL_CONFIG = '/etc/yt/interstitials.json';
 const PREVIEW_FILE = '/opt/yt/web/frontend/stream-preview.jpg';
 const MODE_FILE = '/etc/yt/mode';
 const LOCAL_CONF = '/etc/yt/local.conf';
@@ -528,6 +529,28 @@ function readJsonFile(filename) {
   try { return JSON.parse(fs.readFileSync(filename, 'utf8')); } catch { return null; }
 }
 
+function validInterstitialSettings(value) {
+  return value && typeof value.enabled === 'boolean' &&
+    Number.isInteger(value.intervalMinutes) && value.intervalMinutes >= 1 && value.intervalMinutes <= 1440 &&
+    Array.isArray(value.clips) && value.clips.length <= 50 && (!value.enabled || value.clips.length > 0) &&
+    value.clips.every(name => typeof name === 'string' && /^[A-Za-z0-9][A-Za-z0-9 _.-]{0,119}$/.test(name)) &&
+    new Set(value.clips).size === value.clips.length;
+}
+
+let interstitialListing;
+function listInterstitialClips() {
+  if (!interstitialListing) {
+    interstitialListing = new Promise(resolve => {
+      execFile('python3', ['/usr/local/bin/streamer-control.py', 'interstitial-library'],
+        { timeout: 3000, killSignal: 'SIGKILL' }, (error, stdout) => {
+          if (error) return resolve(null);
+          try { resolve(JSON.parse(stdout)); } catch { resolve(null); }
+        });
+    }).finally(() => { interstitialListing = undefined; });
+  }
+  return interstitialListing;
+}
+
 function processMatches(pid, started) {
   if (!Number.isInteger(pid) || pid <= 0 || typeof started !== 'string' || !started) return false;
   try {
@@ -643,7 +666,8 @@ function streamerSnapshot(props, probe = false) {
     active, state: props.ActiveState || 'unknown',
     uptimeSeconds: active && !isNaN(entered) ? Math.floor((Date.now() - entered.getTime()) / 1000) : null,
     nowFile: position.nowPlaying,
-    nowPlaying: position.nowPlaying ? displayName(position.nowPlaying) : null,
+    nowPlaying: control?.current.interstitial ? `Interstitial: ${control.current.interstitial}` :
+      position.nowPlaying ? displayName(position.nowPlaying) : null,
     upNext: position.upNext.map(filename => ({
       file: filename, name: displayName(filename),
       duration: probe ? probeDuration(path.join(VIDEO_DIR, filename)) : durationCache.get(filename) || 0
@@ -1062,6 +1086,28 @@ const server = http.createServer(async (req, res) => {
     }
 
     // ─── GET /api/settings ─────────────────────────────────────────
+    if (req.method === 'GET' && req.url === '/api/interstitials') {
+      const available = await listInterstitialClips();
+      const saved = readJsonFile(INTERSTITIAL_CONFIG);
+      const { enabled, intervalMinutes, clips } = validInterstitialSettings(saved) ? saved :
+        { enabled: false, intervalMinutes: 60, clips: [] };
+      return jsonResponse(res, 200, { enabled, intervalMinutes, clips, available });
+    }
+
+    if (req.method === 'PUT' && req.url === '/api/interstitials') {
+      const body = await readBody(req);
+      let parsed;
+      try { parsed = JSON.parse(body); } catch {
+        return jsonResponse(res, 400, { error: 'Invalid JSON' });
+      }
+      if (!validInterstitialSettings(parsed)) {
+        return jsonResponse(res, 400, { error: 'Use a whole-minute interval from 1 to 1440 and select 1 to 50 distinct clips to enable interstitials.' });
+      }
+      const { enabled, intervalMinutes, clips } = parsed;
+      writeAtomic(INTERSTITIAL_CONFIG, JSON.stringify({ enabled, intervalMinutes, clips }) + '\n');
+      return jsonResponse(res, 200, { enabled, intervalMinutes, clips });
+    }
+
     if (req.method === 'GET' && req.url === '/api/settings') {
       const schedule = readSchedule();
       jsonResponse(res, 200, {

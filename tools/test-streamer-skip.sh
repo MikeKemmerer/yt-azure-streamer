@@ -58,6 +58,9 @@ run_case() {
 run_case 0 true
 run_case 42 false
 run_case skip true
+CURRENT_INTERSTITIAL=true
+run_case 42 true
+CURRENT_INTERSTITIAL=false
 
 BOOKMARK=$(sed -n '/# Failed playback must retain its bookmark/,/# An explicit stop job/{
   /# An explicit stop job/d

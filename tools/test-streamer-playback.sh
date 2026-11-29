@@ -25,6 +25,7 @@ eval "$CONTROL_SETUP"
 [[ -x "$WORK_DIR/bin/streamer-control.py" ]]
 CONTROL_COMMAND+=(--run "$WORK_DIR/run" --etc "$WORK_DIR/etc" --overlays "$WORK_DIR/overlays")
 eval "$(sed -n '/^playback_control() {/p; /^cleanup_telemetry() {/,/^}/p' "$STREAMER")"
+active_profiles() { ACTIVE_PROFILES=(); }
 
 for name in A B C D; do
   duration=4

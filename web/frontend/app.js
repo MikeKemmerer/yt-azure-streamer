@@ -711,6 +711,118 @@ document.getElementById('settings-form').addEventListener('submit', async (e) =>
 });
 
 /* ── Playlist / Videos ───────────────────────────────────────────── */
+const interstitialSettings = document.getElementById('interstitial-settings');
+const interstitialFields = document.getElementById('interstitial-fields');
+const interstitialEnabled = document.getElementById('interstitial-enabled');
+const interstitialInterval = document.getElementById('interstitial-interval');
+const interstitialList = document.getElementById('interstitial-clips');
+const interstitialPicker = document.getElementById('interstitial-available');
+const interstitialRefresh = document.getElementById('interstitial-refresh');
+const interstitialAdd = document.getElementById('interstitial-add');
+const interstitialLibraryStatus = document.getElementById('interstitial-library-status');
+const interstitialStatus = document.getElementById('interstitial-status');
+let interstitialOrder = [];
+let interstitialLibrary = null;
+let interstitialLoaded = false;
+
+function renderInterstitials() {
+  const profiles = new Map((interstitialLibrary || []).map(clip => [clip.name, clip.profiles.join(', ')]));
+  const previous = interstitialPicker.value;
+  const choices = [...profiles.keys()].filter(name => !interstitialOrder.includes(name));
+  interstitialPicker.replaceChildren(...choices.map(name => new Option(`${name} (${profiles.get(name)})`, name)));
+  if (choices.includes(previous)) interstitialPicker.value = previous;
+  interstitialPicker.disabled = interstitialAdd.disabled = !choices.length || interstitialOrder.length >= 50;
+  if (interstitialLibrary === null) {
+    interstitialLibraryStatus.textContent = 'Interstitial storage unavailable. Check the BlobFuse2 mount, then refresh.';
+  } else if (!interstitialLibrary.length) {
+    interstitialLibraryStatus.textContent = 'No clips found. Upload clips to the interstitials container, then refresh.';
+  } else if (!choices.length) {
+    interstitialLibraryStatus.textContent = 'All available clips are selected.';
+  } else {
+    interstitialLibraryStatus.textContent = '';
+  }
+  document.getElementById('interstitial-empty').hidden = interstitialOrder.length > 0;
+  interstitialList.innerHTML = interstitialOrder.map((name, index) => {
+    const buttons = [['up', 'Move up', index === 0], ['down', 'Move down', index === interstitialOrder.length - 1],
+      ['remove', 'Remove', false]];
+    const labelName = esc(name).replaceAll('"', '&quot;');
+    return `<li><bdi>${esc(name)}</bdi> <span class="hint">(${esc(profiles.get(name) ||
+      (interstitialLibrary === null ? 'availability unknown' : 'missing'))})</span>
+      <div class="interstitial-actions">${buttons.map(([action, label, disabled]) =>
+        `<button type="button" class="secondary" data-action="${action}" data-index="${index}"
+          aria-label="${label} ${labelName}" ${disabled ? 'disabled' : ''}>${label}</button>`).join('')}</div></li>`;
+  }).join('');
+}
+
+async function loadInterstitials() {
+  if (interstitialRefresh.disabled) return;
+  interstitialRefresh.disabled = true;
+  interstitialLibraryStatus.textContent = 'Checking interstitial storage…';
+  try {
+    const data = await api('/api/interstitials');
+    interstitialLibrary = data.available;
+    if (!interstitialLoaded) {
+      interstitialEnabled.checked = data.enabled;
+      interstitialInterval.value = data.intervalMinutes;
+      interstitialOrder = data.clips;
+      interstitialLoaded = true;
+      interstitialFields.disabled = false;
+    }
+    renderInterstitials();
+  } catch (e) {
+    interstitialLibraryStatus.textContent = interstitialLoaded ?
+      `Could not refresh clips: ${e.message}` : `Could not load interstitial settings. Close and reopen this section to retry. ${e.message}`;
+  } finally { interstitialRefresh.disabled = false; }
+}
+
+interstitialSettings.addEventListener('toggle', () => {
+  if (interstitialSettings.open && !interstitialLoaded) loadInterstitials();
+});
+interstitialRefresh.addEventListener('click', loadInterstitials);
+interstitialAdd.addEventListener('click', () => {
+  const name = interstitialPicker.value;
+  if (!name || interstitialOrder.includes(name) || interstitialOrder.length >= 50) return;
+  interstitialOrder.push(name);
+  renderInterstitials();
+  if (interstitialAdd.disabled) interstitialList.lastElementChild.querySelector('[data-action="remove"]').focus();
+});
+interstitialList.addEventListener('click', (e) => {
+  const button = e.target.closest('button[data-action]');
+  if (!button) return;
+  const { action, index } = button.dataset;
+  const from = Number(index);
+  let to = from;
+  if (action === 'remove') {
+    interstitialOrder.splice(from, 1);
+    to = Math.min(from, interstitialOrder.length - 1);
+  } else {
+    to = from + (action === 'up' ? -1 : 1);
+    if (to < 0 || to >= interstitialOrder.length) return;
+    [interstitialOrder[from], interstitialOrder[to]] = [interstitialOrder[to], interstitialOrder[from]];
+  }
+  renderInterstitials();
+  const row = interstitialList.children[to];
+  (row?.querySelector(`[data-action="${action}"]:not(:disabled)`) ||
+    row?.querySelector('button:not(:disabled)') ||
+    (interstitialPicker.disabled ? interstitialRefresh : interstitialPicker)).focus();
+});
+document.getElementById('interstitial-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  if (interstitialEnabled.checked && !interstitialOrder.length) {
+    showStatus(interstitialStatus, 'Add at least one clip before enabling interstitials.', false, true);
+    return;
+  }
+  const settings = { enabled: interstitialEnabled.checked, intervalMinutes: interstitialInterval.valueAsNumber, clips: interstitialOrder };
+  interstitialFields.disabled = true;
+  showStatus(interstitialStatus, 'Saving interstitials…', null, true);
+  try {
+    await api('/api/interstitials', { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(settings) });
+    showStatus(interstitialStatus, 'Interstitial settings saved. Changes apply at the next recording gap.', true);
+  } catch (e) { showStatus(interstitialStatus, e.message, false, true); }
+  finally { interstitialFields.disabled = false; }
+});
+
 
 let videoData = [];
 let sortableInstance = null;
