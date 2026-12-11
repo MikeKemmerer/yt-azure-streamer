@@ -118,7 +118,8 @@ class ContinuousTests(unittest.TestCase):
                 (root / name).mkdir(parents=True)
             for name in ("streamer-control.py", "streamer-transport.py"):
                 (root / "bin" / name).write_bytes((STREAMER / name).read_bytes())
-            make_clip(root / "media/A.mp4", "green", "160x90", seconds=6)
+            # Prefetch and the four-second lock must fire on different loop iterations.
+            make_clip(root / "media/A.mp4", "green", "160x90", seconds=12)
             make_clip(root / "media/B.mp4", "green", "160x90", seconds=6, rate=1, audio=False)
             make_clip(root / "interstitials/Welcome-landscape.mp4", "red", "160x90")
             make_clip(root / "interstitials/Welcome-portrait.mp4", "blue", "90x160")
@@ -201,6 +202,8 @@ class ContinuousTests(unittest.TestCase):
                         log.seek(0)
                         self.fail(log.read())
 
+                    warmed = wait_state(lambda s: (root / "run/streamer-prefetched-inventory.json").exists())
+                    self.assertFalse(warmed.get("nextLocked"), "File prefetch should finish before the later queue lock")
                     state = wait_state(lambda s: s.get("nextLocked"))
                     self.assertTrue(Path(state["current"]["file"]).name == "A.mp4")
                     command = {"session": state["session"], "revision": state["revision"], "id": "clear",
@@ -286,7 +289,7 @@ class ContinuousTests(unittest.TestCase):
                 if delay:
                     self.assertEqual([run[0] for run in runs], ["green", "dark", color, "green"], f"{name}: {runs}")
                     self.assertGreaterEqual(runs.pop(1)[1], 60, "Missing filler during the delayed handoff")
-                self.assertEqual(runs, [["green", 180], [color, 90], ["green", 180]],
+                self.assertEqual(runs, [["green", 360], [color, 90], ["green", 180]],
                                  f"{name}: a prepared cut showed a card or lost frames")
 
 

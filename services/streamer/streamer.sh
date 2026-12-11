@@ -1031,16 +1031,16 @@ os.replace(temporary, '$NOW_FILE')
           PREFETCH_PID=$!
           PREFETCH_AT=0
         fi
-        if [[ $STAGE_AT -gt 0 && $SECONDS -ge $STAGE_AT && ! -f "$STOP_SIGNAL" && ! -f "$RESTART_SIGNAL" ]]; then
-          STAGE_AT=0
-          if playback_control lock-next; then
-            stage_lookahead "$((EXPECTED_END > SECONDS ? EXPECTED_END - SECONDS : 0))"
-          fi
+      fi
+      if [[ $STAGE_AT -gt 0 && $SECONDS -ge $STAGE_AT && ! -f "$STOP_SIGNAL" && ! -f "$RESTART_SIGNAL" ]]; then
+        STAGE_AT=0
+        if playback_control lock-next; then
+          stage_lookahead "$((EXPECTED_END > SECONDS ? EXPECTED_END - SECONDS : 0))"
         fi
-        if [[ -n "$CLIP_DIR" ]]; then
-          publish_preview "$CLIP_DIR/land.jpg" "$PREVIEW_LANDSCAPE"
-          publish_preview "$CLIP_DIR/port.jpg" "$PREVIEW_PORTRAIT"
-        fi
+      fi
+      if [[ -n "$CLIP_DIR" ]]; then
+        publish_preview "$CLIP_DIR/land.jpg" "$PREVIEW_LANDSCAPE"
+        publish_preview "$CLIP_DIR/port.jpg" "$PREVIEW_PORTRAIT"
       fi
     fi
     if [[ "${CONTROL_ENABLED:-false}" == true && -f "$CONTROL_REQUEST" ]]; then
