@@ -583,6 +583,9 @@ function submitControl(command, state) {
   if (command.session !== state.session || command.revision !== state.revision) {
     throw Object.assign(new Error('Playback queue changed; reload before editing'), { status: 409 });
   }
+  if (state.nextLocked) {
+    throw Object.assign(new Error('The next clip is locked until the transition'), { status: 409 });
+  }
   if (fs.existsSync(CONTROL_REQUEST)) {
     const pending = readJsonFile(CONTROL_REQUEST);
     if (pending && pending.id === command.id) return { id: command.id, status: 'accepted' };

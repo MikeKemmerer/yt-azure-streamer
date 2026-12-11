@@ -286,7 +286,7 @@ In local mode, **Schedule > YouTube-driven scheduling** can replace weekly sched
 
 This integration is **read-only**. In Studio, bind each event to the output's configured stream key and enable **Auto-start and Auto-stop**. Local RTMP starts at the due time; YouTube goes live after receiving the input. Local checks, media opening/Blobfuse, and YouTube processing introduce delay, so publication is not frame-accurate.
 
-**Important:** Auto-stop can irreversibly end the broadcast after roughly a minute without input. A long per-sermon reconnect, encoder retry, or network/storage outage may therefore end an eight-hour show prematurely. Use an unlisted multi-sermon trial before enabling production scheduling. This does not introduce a continuous encoder or write-enabled lifecycle control.
+**Important:** Auto-stop can irreversibly end the broadcast after roughly a minute without input. Use an unlisted multi-sermon trial before enabling production scheduling. [Continuous RTMP mode](#continuous-rtmp-beta-opt-in) can bridge gaps between clips, but cannot cover a network outage. Scheduling remains read-only.
 
 ### One-time read-only authorization
 
@@ -513,6 +513,47 @@ Action acceptance is not proof of playback. The UI waits for player acknowledgem
 Live status uses authenticated same-origin SSE with polling fallback. Encoder health is report-only: measured progress, sustained speed, startup grace, and sample freshness distinguish healthy/slow/stalled/unknown. The UI shows sample age and uncertainty reasons. Encoder/reader process-start identities distinguish a running encoder with missing progress from a failed telemetry reader or reused PID; completed videos are not reported as stalls. Telemetry uses a small loopback UDP reader so reader failure cannot block ffmpeg. No extra encoder, GPU, or recovery policy is added.
 
 For an installed-host update, deploy backend, streamer, helper, and scheduler together and deliberately restart the streamer with the updater's `--restart-streamer` option. The default updater still does not interrupt playback. New live controls remain unavailable until an updated player is running, and restart resets session edits.
+
+### Continuous RTMP (beta, opt-in)
+
+`YT_CONTINUOUS_RTMP=1` keeps one YouTube connection per active output while the
+player changes recordings or interstitials. It starts the next encoder behind
+the current clip and cuts directly to the prepared audio and video. Only a
+delayed or failed source triggers the **Next video starting shortly** card
+with silent audio. The card is not a playlist item or a bookmark. Scheduled
+or manual stops, church pauses, and handoffs still disconnect intentionally
+so YouTube Auto-stop can end the broadcast. A broken RTMP connection itself
+still requires reconnecting from the playback checkpoint.
+
+The beta uses a fixed output canvas at the selected resolution and stereo
+audio so the publisher does not have to renegotiate at every clip. It warms at
+most one upcoming recording of up to 128 MiB, asynchronously about a minute
+before the current video ends when there is time. It also scans the library
+before the boundary, reusing that inventory only for the same playback and
+queue revision. BlobFuse2's file cache can download the full recording on open.
+The next clip locks about 30 seconds before the end of the current clip, or
+near the start of shorter clips. Set `YT_NEXT_CLIP_LOCK_SECONDS` (1–120) to
+change that interval. Live queue changes, Play Now, and Skip are rejected
+until the transition. Stop after current, Stop now, and scheduler stops still
+take priority. If the locked media disappears or the outputs change, the
+publisher falls back to normal clip selection.
+
+**After the current broadcast has finished**, pick an idle window outside a
+scheduled start. On a locally patched host, back up the installed scripts and
+copy `streamer.sh`, `streamer-control.py`, and `streamer-transport.py` from the
+same beta checkout to `/usr/local/bin/` with mode `0755`. Deploy the matching
+web backend for immediate queue-lock errors in the dashboard. Do not run the
+reset-based updater on a locally modified checkout to install just this
+feature. Add `Environment=YT_CONTINUOUS_RTMP=1` under `[Service]` in a dedicated
+`/etc/systemd/system/streamer.service.d/continuous-rtmp.conf` drop-in, then run
+`sudo systemctl daemon-reload`. This does not start the streamer. Remove only
+that drop-in and reload systemd to restore the per-video publisher on the next
+start. Keep the existing recordings-mount and preview drop-ins.
+
+Check with `python3 tools/test-streamer-transport.py` (Linux with FFmpeg,
+ffprobe, and libx264). Before regular use, run an unlisted broadcast with
+Auto-stop enabled and check a delayed clip transition as well as intentional
+Stop. Use the isolated test or a separate test key, not an active broadcast.
 
 ### API Endpoints
 

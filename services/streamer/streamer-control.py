@@ -10,6 +10,7 @@ import os
 import re
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -20,6 +21,9 @@ from pathlib import Path
 INTERSTITIAL_DIR = "/mnt/interstitials"
 INTERSTITIAL_NAME = r"[A-Za-z0-9][A-Za-z0-9 _.-]{0,119}"
 PROFILES = ("landscape", "portrait")
+RECORDING_EXTENSIONS = (".mp4", ".mkv", ".mov", ".avi", ".ts", ".flv")
+PREFETCH_MAX_BYTES = 128 * 1024 * 1024
+PREFETCH_MAX_AGE = 150
 
 
 def interstitial_library(directory, require_mount=False):
@@ -202,7 +206,7 @@ def apply_command(state, command, available, saved):
     return updated, interrupt
 
 
-def advance(state, saved, available):
+def advance(state, saved, available, locked_refill=None):
     updated = copy.deepcopy(state)
     for action in updated["actions"]:
         if action["id"] == updated["current"].get("actionId") and action["status"] == "starting":
@@ -234,6 +238,9 @@ def advance(state, saved, available):
                 (index for index, item in enumerate(pending) if item["file"] == anchor), 0
             )
             pending = pending[anchor_index:] + pending[:anchor_index]
+            if locked_refill in available:
+                pending = [{"file": locked_refill, "ordinary": True},
+                           *[item for item in pending if item["file"] != locked_refill]]
             updated["upcoming"] = pending
         if not pending:
             updated["stopped"] = True
@@ -256,6 +263,7 @@ class Controller:
         self.state_file = self.run / "streamer-control-state.json"
         self.request_file = self.run / "streamer-control-request.json"
         self.progress_file = self.run / "streamer-progress.json"
+        self.prefetch_file = self.run / "streamer-prefetched-inventory.json"
         self.onair_file = self.run / "streamer-onair.json"
         self.resume_file = self.etc / "playback-resume.json"
         self.resume_lock = self.etc / "playback-resume.lock"
@@ -351,26 +359,24 @@ class Controller:
             self.progress_file.unlink(missing_ok=True)
         return current.get("offsetSeconds", 0)
 
-    def saved(self):
+    def saved(self, available=None):
         try:
             lines = (self.etc / "playlist.txt").read_text().splitlines()
             files = [
                 line[6:-1].replace("'\\''", "'")
                 for line in lines if line.startswith("file '") and line.endswith("'")
             ]
+            if available is not None:
+                return list(dict.fromkeys(filename for filename in files if filename in available))
             return list(dict.fromkeys(filename for filename in files if os.path.isfile(filename)))
         except OSError:
             return []
 
     def available(self, state):
-        directory = Path(state["videoDir"])
-        return {
-            filename.name: str(filename)
-            for filename in directory.iterdir()
-            if filename.is_file() and filename.suffix.lower() in
-            (".mp4", ".mkv", ".mov", ".avi", ".ts", ".flv")
-            and "\n" not in filename.name and "\r" not in filename.name
-        }
+        with os.scandir(state["videoDir"]) as entries:
+            return {entry.name: entry.path for entry in entries
+                    if Path(entry.name).suffix.lower() in RECORDING_EXTENSIONS
+                    and "\n" not in entry.name and "\r" not in entry.name and entry.is_file()}
 
     def save(self, state):
         state["updatedAt"] = time.time()
@@ -455,6 +461,8 @@ class Controller:
                 "streamer-stop-after-current", "streamer-restart-requested"
             )):
                 raise ValueError("Stop or restart is pending")
+            if state.get("nextLocked"):
+                raise ValueError("The next clip is locked until the transition")
             state, interrupt = apply_command(state, command, self.available(state), self.saved())
         except (ValueError, TypeError, KeyError, OSError) as error:
             state["actions"] = (state["actions"] + [{
@@ -467,9 +475,16 @@ class Controller:
         self.request_file.unlink(missing_ok=True)
         return interrupt
 
-    def prepare(self):
+    def lock_next(self):
         state = read_json(self.state_file)
-        generation = uuid.uuid4().hex
+        if not state.get("nextLocked"):
+            state["nextLocked"] = True
+            self.save(state)
+
+    def prepare(self, generation=None):
+        state = read_json(self.state_file)
+        generation = generation or uuid.uuid4().hex
+        state.pop("nextLocked", None)
         for key in ("encoderPid", "encoderStart", "telemetryPid", "telemetryStart"):
             state["current"].pop(key, None)
         state["current"].update(generation=generation, startedAt=time.time(), onAir=False)
@@ -512,7 +527,7 @@ class Controller:
             state["interstitialAnchor"] = current["startedMonotonic"]
             self.save(state)
 
-    def interstitial(self, state, successor, profiles):
+    def interstitial(self, state, successor, profiles, next_duration=None, at=None):
         config = read_json(self.etc / "interstitials.json")
         if not isinstance(config, dict) or config.get("enabled") is not True:
             return None
@@ -525,9 +540,11 @@ class Controller:
                 or len(set(clips)) != len(clips)):
             return None
 
-        remaining = anchor + interval * 60 - time.monotonic()
+        remaining = anchor + interval * 60 - (time.monotonic() if at is None else at)
         deadline = time.monotonic() + 5
-        duration = probe_media(successor["file"], deadline) if remaining > 0 else 0
+        duration = next_duration
+        if duration is None:
+            duration = probe_media(successor["file"], deadline) if remaining > 0 else 0
         if not interstitial_due(remaining, duration):
             return None
         previous = state.get("lastInterstitial")
@@ -550,27 +567,86 @@ class Controller:
                 }
         return None
 
-    def next(self, completed=False, profiles=()):
+    def next(self, completed=False, profiles=(), report=False, plan_path=None, ends_in=None):
         state = read_json(self.state_file)
-        updated = advance(state, self.saved(), set(self.available(state).values()))
-        if updated["stopped"] and updated["explicitEmpty"]:
+        preview = ends_in is not None
+        boundary_at = time.monotonic() + ends_in if preview else None
+        plan = read_json(plan_path, {}) if plan_path and not preview and state.get("nextLocked") else {}
+        if (not isinstance(plan, dict) or plan.get("scope") != self.prefetch_scope(state)
+                or plan.get("profiles") != list(profiles)):
+            plan = {}
+        warmed = self.prefetched_inventory(state) if completed and not state.get("interrupt") else None
+        if plan and completed and not state.get("interrupt"):
+            warmed = plan["inventory"]
+        if warmed and state["upcoming"] and warmed.get("file") != state["upcoming"][0]["file"]:
+            warmed = None
+        if warmed:
+            available = set(warmed["available"])
+        elif state["explicitEmpty"] and not state.get("interrupt"):
+            available = set()
+        else:
+            available = set(self.available(state).values())
+        saved = self.saved(available)
+        locked_refill = plan["inventory"]["file"] if plan and completed and not state.get("interrupt") else None
+        updated = advance(state, saved, available, locked_refill=locked_refill)
+        selected_stat = None
+        if warmed and not updated["stopped"]:
+            try:
+                selected_stat = os.stat(updated["current"]["file"])
+            except OSError:
+                pass
+        if warmed and (selected_stat is None or not stat.S_ISREG(selected_stat.st_mode)):
+            warmed = None
+            available = set(self.available(state).values())
+            saved = self.saved(available)
+            updated = advance(state, saved, available)
+        if not preview and updated["stopped"] and updated["explicitEmpty"]:
             (self.run / "streamer-queue-hold").touch()
+        selected = updated["current"]["file"]
+        pinned = (plan and selected_stat and not updated["stopped"] and selected == plan["inventory"]["file"]
+                  and self.file_version(selected_stat) == plan["inventory"]["version"])
+        if pinned and plan["clip"]:
+            try:
+                pinned = all(self.file_version(os.stat(path)) == version for path, version in plan["clipVersions"])
+            except OSError:
+                pinned = False
+        duration = None
+        clip = None
         if (completed and profiles and not updated["stopped"] and not state.get("interrupt")
                 and not state["current"].get("interstitial")):
-            clip = self.interstitial(state, updated["current"], profiles)
+            if warmed and selected == warmed.get("file") and self.file_version(selected_stat) == warmed.get("version"):
+                duration = warmed.get("duration")
+            if preview and duration is None:
+                duration = probe_media(selected, time.monotonic() + 4)
+            clip = plan["clip"] if pinned else self.interstitial(
+                state, updated["current"], profiles, next_duration=duration,
+                at=boundary_at)
             if clip and not any((self.run / f"streamer-{signal}").exists()
                                 for signal in ("stop-after-current", "restart-requested", "skip")):
                 updated["upcoming"].insert(0, updated["current"])
                 updated["current"] = clip
                 updated["lastInterstitial"] = clip["interstitial"]
-        self.save(updated)
+        if preview:
+            if plan_path and not updated["stopped"]:
+                inventory = {"available": sorted(available), "file": selected,
+                             "duration": duration or None, "version": self.file_version(os.stat(selected))}
+                versions = [[file, self.file_version(os.stat(file))]
+                            for file in (clip["file"], clip["secondInput"]) if file] if clip else []
+                atomic_json(plan_path, {"scope": self.prefetch_scope(state), "profiles": list(profiles),
+                                       "inventory": inventory, "clip": clip, "clipVersions": versions})
+        else:
+            self.save(updated)
+            if pinned:
+                plan_path.with_name("accepted").touch()
+        if report:
+            self.selection(updated, saved)
         return updated
 
-    def selection(self, state):
+    def selection(self, state, saved=None):
         if state.get("stopped"):
             print("STOP" if state["explicitEmpty"] else "UNAVAILABLE")
             return
-        saved = self.saved()
+        saved = self.saved() if saved is None else saved
         current = state["current"]
         print(current["file"])
         print("true" if current["ordinary"] else "false")
@@ -580,7 +656,51 @@ class Controller:
             print(current["secondInput"])
             print(current["duration"])
 
-    def telemetry(self, generation):
+    def prefetch_scope(self, state):
+        return [state["session"], state["revision"], state["current"].get("generation"), state["videoDir"]]
+
+    @staticmethod
+    def file_version(metadata):
+        return [metadata.st_ino, metadata.st_size, metadata.st_mtime_ns]
+
+    def prefetched_inventory(self, state):
+        warmed = read_json(self.prefetch_file, {})
+        if (isinstance(warmed, dict) and warmed.get("scope") == self.prefetch_scope(state)
+                and isinstance(warmed.get("at"), (int, float)) and isinstance(warmed.get("available"), list)
+                and 0 <= time.monotonic() - warmed["at"] <= PREFETCH_MAX_AGE):
+            return warmed
+        return None
+
+    def prefetch(self):
+        with (self.run / "streamer-prefetch.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                state = read_json(self.state_file, {})
+                if not state.get("current", {}).get("onAir") or state.get("interrupt") or state.get("explicitEmpty"):
+                    return
+                os.nice(10)
+                available = set(self.available(state).values())
+                successor = advance(state, self.saved(available), available)
+                if successor["stopped"]:
+                    return
+                media = Path(successor["current"]["file"])
+                warmed = {"scope": self.prefetch_scope(state), "at": time.monotonic(),
+                          "available": sorted(available), "file": str(media)}
+                atomic_json(self.prefetch_file, warmed)
+                metadata = media.stat()
+                if media.parent != Path(state["videoDir"]) or not 0 < metadata.st_size <= PREFETCH_MAX_BYTES:
+                    return
+                # Opening a BlobFuse2 file-cache input warms the full blob without decoding it.
+                with media.open("rb") as source:
+                    source.read(1)
+                duration = probe_media(str(media), time.monotonic() + 2)
+                version = self.file_version(metadata)
+                if duration and version == self.file_version(media.stat()):
+                    atomic_json(self.prefetch_file, {**warmed, "duration": duration, "version": version})
+            except OSError:
+                return
+
+    def telemetry(self, generation, staged=False):
         # UDP keeps advisory telemetry independent of reader availability/backpressure.
         receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         receiver.bind(("127.0.0.1", 0))
@@ -606,6 +726,12 @@ class Controller:
                     if not seconds or not math.isfinite(seconds) or not math.isfinite(speed):
                         sample = {}
                         continue
+                    if staged:
+                        state = read_json(self.state_file, {}) or {}
+                        if state.get("current", {}).get("generation") != generation:
+                            sample = {}
+                            continue
+                        staged = False
                     data = {
                         "generation": generation, "elapsed": seconds,
                         "speed": speed, "at": time.time(), "end": value == "end",
@@ -627,7 +753,7 @@ class Controller:
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("operation", choices=("init", "command", "prepare", "launched", "confirm", "next", "overlay", "telemetry", "wrap", "title", "checkpoint", "complete", "offset", "interstitial-library"))
+    parser.add_argument("operation", choices=("init", "command", "lock-next", "prepare", "launched", "confirm", "next", "lookahead", "prefetch", "overlay", "telemetry", "wrap", "title", "checkpoint", "complete", "offset", "interstitial-library"))
     parser.add_argument("--text", default="")
     parser.add_argument("--width", type=int, default=40)
     parser.add_argument("--lines", type=int, choices=(2, 3), default=3)
@@ -640,6 +766,9 @@ def main():
     parser.add_argument("--telemetry-pid", type=int, default=0)
     parser.add_argument("--video-dir")
     parser.add_argument("--generation")
+    parser.add_argument("--staged", action="store_true")
+    parser.add_argument("--plan", type=Path)
+    parser.add_argument("--ends-in", type=float)
     parser.add_argument("--interstitial-dir", default=INTERSTITIAL_DIR)
     parser.add_argument("--completed", action="store_true")
     parser.add_argument("--profiles", nargs="*", choices=PROFILES, default=[])
@@ -665,14 +794,22 @@ def main():
     elif args.operation == "command":
         print("interrupt" if controller.command() else "continue")
     elif args.operation == "prepare":
-        print(controller.prepare())
+        print(controller.prepare(args.generation))
+    elif args.operation == "lock-next":
+        controller.lock_next()
     elif args.operation == "confirm":
         controller.confirm()
     elif args.operation == "launched":
         controller.launched(args.encoder_pid, args.telemetry_pid)
-    elif args.operation == "next":
+    elif args.operation in ("next", "lookahead"):
         profiles = tuple(profile for profile in PROFILES if profile in args.profiles)
-        controller.selection(controller.next(completed=args.completed, profiles=profiles))
+        if args.operation == "lookahead" and args.ends_in is None:
+            parser.error("lookahead requires --ends-in")
+        controller.next(completed=args.completed or args.operation == "lookahead", profiles=profiles,
+                        report=True, plan_path=args.plan,
+                        ends_in=args.ends_in if args.operation == "lookahead" else None)
+    elif args.operation == "prefetch":
+        controller.prefetch()
     elif args.operation == "overlay":
         controller.overlay(read_json(controller.state_file))
     elif args.operation == "checkpoint":
@@ -683,7 +820,7 @@ def main():
         print(controller.offset())
     else:
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-        controller.telemetry(args.generation)
+        controller.telemetry(args.generation, staged=args.staged)
 
 
 if __name__ == "__main__":

@@ -24,7 +24,7 @@ CONTROL_SETUP=$(sed -n '/^CONTROL_HELPER=/,/^CONTROL_REQUEST=/{
 eval "$CONTROL_SETUP"
 [[ -x "$WORK_DIR/bin/streamer-control.py" ]]
 CONTROL_COMMAND+=(--run "$WORK_DIR/run" --etc "$WORK_DIR/etc" --overlays "$WORK_DIR/overlays")
-eval "$(sed -n '/^playback_control() {/p; /^cleanup_telemetry() {/,/^}/p' "$STREAMER")"
+eval "$(sed -n '/^playback_control() {/p; /^cleanup_telemetry() {/,/^}/p; /^progress_args() {/,/^}/p' "$STREAMER")"
 active_profiles() { ACTIVE_PROFILES=(); }
 
 for name in A B C D; do
@@ -57,6 +57,7 @@ BOOKMARK=$(sed -n '/# Failed playback must retain its bookmark/,/# An explicit s
 QUEUE_TAIL=$(sed -n '/# Adopt playlist changes/,$p' "$STREAMER" | sed '$d')
 mapfile -t CONTROL_PLAYBACK < <(playback_control init --owner "$$" --video-dir "$WORK_DIR/media")
 EXTRA_INPUTS=()
+INPUT_PACE=(-re)
 OUTPUT_ARGS=(-map "[video]" -c:v libx264 -preset veryfast -f null -)
 FILTER_COMPLEX="[0:v]null[video]"
 

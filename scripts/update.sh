@@ -66,6 +66,7 @@ SCRIPTS_CHANGED=false
 declare -A SCRIPT_MAP=(
   ["services/streamer/streamer.sh"]="/usr/local/bin/streamer.sh"
   ["services/streamer/streamer-control.py"]="/usr/local/bin/streamer-control.py"
+  ["services/streamer/streamer-transport.py"]="/usr/local/bin/streamer-transport.py"
   ["services/streamer/streamer-diagnostics.py"]="/usr/local/bin/streamer-diagnostics.py"
   ["services/scheduler/scheduler.sh"]="/usr/local/bin/scheduler.sh"
   ["services/scheduler/youtube-schedule.py"]="/usr/local/bin/youtube-schedule.py"

@@ -834,6 +834,12 @@ async function testLiveCommands() {
   files.set('/run/streamer-control-state.json', JSON.stringify(fixture.state));
   assert.strictEqual((await submit({ operation: 'now', file: 'alpha.mp4' })).status, 200,
     'an already-applied action must not interrupt twice');
+  fixture.state.nextLocked = true;
+  files.set('/run/streamer-control-state.json', JSON.stringify(fixture.state));
+  const locked = await submit({ id: 'late-change' });
+  assert.strictEqual(locked.status, 409);
+  assert.match(locked.body.error, /locked until the transition/);
+  assert(!files.has('/run/streamer-control-request.json'));
   files.set('/proc/4242/stat', 'different process');
   assert.strictEqual((await submit({ id: 'new-command' })).status, 503);
   const stopped = liveBackend({ active: false });

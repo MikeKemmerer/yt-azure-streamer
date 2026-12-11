@@ -93,7 +93,7 @@ class ProgressTests(unittest.TestCase):
             prefix = next(
                 line.strip().split('"${EXTRA_INPUTS[@]}"')[0]
                 for line in source.splitlines()
-                if line.strip().startswith('ffmpeg -y "${INPUT_FLAGS[@]}" -re ')
+                if line.strip().startswith('ffmpeg -y "${INPUT_FLAGS[@]}" "${INPUT_PACE[@]}" ')
             )
             receiver = subprocess.Popen([
                 "python3", str(HELPER), "telemetry", "--generation", generation, *options
@@ -105,7 +105,7 @@ class ProgressTests(unittest.TestCase):
                 port = int(receiver.stdout.readline().strip())
                 environment = {**os.environ, "VIDEO": str(media), "RESUME_SECONDS": "2"}
                 encoder = subprocess.Popen([
-                    "bash", "-c", "exec " + prefix + " -nostdin -hide_banner -loglevel error"
+                    "bash", "-c", "INPUT_PACE=(-re); exec " + prefix + " -nostdin -hide_banner -loglevel error"
                     f" -progress 'udp://127.0.0.1:{port}?pkt_size=1024&connect=0'"
                     " -c:v libx264 -preset veryfast -f null -",
                 ], env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -140,7 +140,7 @@ class ProgressTests(unittest.TestCase):
                 audio_setup = source[source.index("  EXTRA_INPUTS=()"):
                                      source.index("\n}\n\nactive_profiles()")]
                 result = subprocess.run([
-                    "bash", "-c", audio_setup + "\n" + prefix.replace(" -re ", " ", 1)
+                    "bash", "-c", audio_setup + "\n" + prefix
                     + ' "${EXTRA_INPUTS[@]}" -nostdin -hide_banner -loglevel error -progress pipe:1'
                     ' -filter_complex "$AUDIO_FILTER" -map 0:v -map "[audio]"'
                     " -c:v libx264 -preset veryfast -c:a aac -f null -",

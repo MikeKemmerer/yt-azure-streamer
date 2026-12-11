@@ -99,6 +99,115 @@ class QueueTests(unittest.TestCase):
     def upcoming(self):
         return [Path(item["file"]).name for item in self.state["upcoming"]]
 
+    def test_prefetch_warms_only_one_on_air_successor_without_editing_queue(self):
+        self.state["current"]["onAir"] = True
+        self.actor.save(self.state)
+        Path(self.files[1]).write_bytes(b"sample video")
+        existing_open = Path.open
+        warmed = []
+
+        def record_open(path, *args, **kwargs):
+            if path.parent == self.media:
+                warmed.append(path.name)
+            return existing_open(path, *args, **kwargs)
+
+        with patch.object(Path, "open", record_open), patch.object(control.os, "nice"), \
+                patch.object(control, "probe_media", return_value=45):
+            before = self.actor.state_file.read_bytes()
+            self.actor.prefetch()
+            self.assertEqual(warmed, ["B.mp4"])
+            self.assertEqual(self.actor.state_file.read_bytes(), before)
+            self.assertEqual(control.read_json(self.actor.prefetch_file)["duration"], 45)
+
+            with patch.object(control, "PREFETCH_MAX_BYTES", 1):
+                self.actor.prefetch()
+            self.assertEqual(warmed, ["B.mp4"], "an oversized source must not be opened")
+
+            self.state["interrupt"] = {"file": self.files[3]}
+            self.actor.save(self.state)
+            self.actor.prefetch()
+            self.assertEqual(warmed, ["B.mp4"], "a pending interrupt takes precedence")
+
+    def test_prefetched_inventory_removes_boundary_scan_but_checks_changes_and_deletions(self):
+        self.state["current"]["onAir"] = True
+        self.actor.save(self.state)
+        with patch.object(control.os, "nice"):
+            self.actor.prefetch()
+        with patch.object(self.actor, "available", side_effect=AssertionError("unexpected boundary scan")):
+            self.assertEqual(self.actor.next(completed=True)["current"]["file"], self.files[1])
+
+        self.assertIsNone(self.actor.prefetched_inventory(control.read_json(self.actor.state_file)))
+        self.actor.save(self.state)
+        Path(self.files[1]).unlink()
+        with patch.object(self.actor, "available", wraps=self.actor.available) as scan:
+            self.assertEqual(self.actor.next(completed=True)["current"]["file"], self.files[2])
+            scan.assert_called_once()
+
+    def test_locked_queue_rejects_replacement_and_unlocks_on_new_generation(self):
+        self.actor.lock_next()
+        locked = control.read_json(self.actor.state_file)
+        for operation, values in (("replace", {"files": []}), ("next", {"file": "C.mp4"}),
+                                  ("now", {"file": "C.mp4"}), ("skip", {})):
+            self.state = control.read_json(self.actor.state_file)
+            control.atomic_json(self.actor.request_file, self.command(operation, **values))
+            self.assertFalse(self.actor.command())
+            after = control.read_json(self.actor.state_file)
+            self.assertIn("locked", after["actions"][-1]["error"])
+            self.assertEqual(after["revision"], locked["revision"])
+            self.assertEqual(after["upcoming"], locked["upcoming"])
+        self.actor.next(completed=True)
+        self.actor.prepare()
+        self.state = control.read_json(self.actor.state_file)
+        self.assertNotIn("nextLocked", self.state)
+        control.atomic_json(self.actor.request_file, self.command("replace", files=["D.mp4"]))
+        self.actor.command()
+        self.assertEqual(control.read_json(self.actor.state_file)["upcoming"][0]["file"], self.files[3])
+
+    def test_locked_plan_pins_interstitial_but_rejects_replaced_media(self):
+        interstitials = self.media.parent / "interstitials"
+        interstitials.mkdir()
+        welcome = interstitials / "Welcome-portrait.mp4"
+        welcome.touch()
+        self.actor.interstitial_dir = interstitials
+        self.state["interstitialAnchor"] = time.monotonic() - 57
+        for replaced in (False, True):
+            with self.subTest(replaced=replaced):
+                if welcome.exists():
+                    welcome.unlink()
+                welcome.touch()
+                self.actor.save(self.state)
+                self.actor.lock_next()
+                config = self.actor.etc / "interstitials.json"
+                control.atomic_json(config, {"enabled": True, "intervalMinutes": 1, "clips": ["Welcome"]})
+                folder = self.actor.run / str(replaced)
+                folder.mkdir()
+                plan = folder / "plan.json"
+                with patch.object(control, "probe_media", return_value=2):
+                    before = self.actor.state_file.read_bytes()
+                    predicted = self.actor.next(completed=True, profiles=("portrait",), plan_path=plan, ends_in=5)
+                    self.assertEqual(predicted["current"]["file"], str(welcome))
+                    self.assertEqual(self.actor.state_file.read_bytes(), before)
+                    control.atomic_json(config, {"enabled": False})
+                    if replaced:
+                        welcome.write_bytes(b"replacement clip")
+                    actual = self.actor.next(completed=True, profiles=("portrait",), plan_path=plan)
+                self.assertEqual((folder / "accepted").exists(), not replaced)
+                self.assertEqual(actual["current"]["file"], self.files[1] if replaced else str(welcome))
+
+    def test_locked_refill_keeps_its_first_clip_when_saved_order_changes(self):
+        state = self.actor.init(3, os.getpid(), str(self.media))
+        state["upcoming"] = []
+        self.actor.save(state)
+        self.actor.lock_next()
+        plan = self.actor.run / "plan.json"
+        predicted = self.actor.next(completed=True, plan_path=plan, ends_in=5)
+        first = predicted["current"]["file"]
+        (self.actor.etc / "playlist.txt").write_text(f"file '{self.files[0]}'\nfile '{self.files[2]}'\n")
+        actual = self.actor.next(completed=True, plan_path=plan)
+        self.assertTrue((self.actor.run / "accepted").exists())
+        self.assertEqual(actual["current"]["file"], first)
+        self.assertEqual([item["file"] for item in actual["upcoming"]], [self.files[0], self.files[2]])
+
     def next(self):
         self.state = control.advance(self.state, self.files, set(self.files))
         return Path(self.state["current"]["file"]).name
