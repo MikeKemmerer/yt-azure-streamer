@@ -1210,6 +1210,8 @@ function testMeasuredHealth() {
   assert.strictEqual(playbackHealth(current, sample(172, 52), 180, history).status, 'unknown');
   assert.strictEqual(playbackHealth(current, { ...sample(180, 1), generation: 'previous' }, 180, history).status, 'unknown');
   assert.strictEqual(playbackHealth({ generation: 'restarted', startedAt: 180 }, null, 181, history).status, 'starting');
+  assert.deepStrictEqual(playbackHealth({ generation: 'retry', startedAt: 180, encoderExitStatus: 234 },
+    null, 181, history), { status: 'stalled', reason: 'Encoder exited (234); retrying this video' });
 }
 
 function testStaleProgressAndCollectorFailure() {

@@ -615,6 +615,9 @@ function submitControl(command, state) {
 }
 
 function playbackHealth(current, sample, now, history = {}, processes = {}) {
+  if (Number.isInteger(current?.encoderExitStatus) && current.encoderExitStatus > 0) {
+    return { status: 'stalled', reason: `Encoder exited (${current.encoderExitStatus}); retrying this video` };
+  }
   const generation = current && current.generation;
   if (history.generation !== generation) {
     history.generation = generation;

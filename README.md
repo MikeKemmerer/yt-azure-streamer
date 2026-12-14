@@ -824,6 +824,13 @@ and `sudo journalctl -u yt-recordings.service -n 50`. If BlobFuse2 reports
 Use this only with a dedicated read-only cache: startup cleanup discards local
 cached files. The interstitial mount template enables it for its separate cache.
 
+When a read-only BlobFuse2 mount serves blobs that can be replaced externally,
+use `--disable-kernel-cache=true` in the mount command while retaining the
+BlobFuse file cache. A mounted file size that disagrees with Azure can cause
+partial reads or a failed resume. Prefer new names for replacements. If an
+existing mount already has stale metadata, refresh it with playback stopped
+and check that the mounted size and media at the resume point match the blob.
+
 ### Stream starts but YouTube shows no signal
 
 1. Confirm the stream key matches the active YouTube Live event in [YouTube Studio](https://studio.youtube.com/).

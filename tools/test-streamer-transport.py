@@ -20,7 +20,8 @@ def make_clip(path, color, size, seconds=3, rate=30, audio=True, audio_seconds=N
         ["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", f"color={color}:s={size}:r={rate}:d={seconds}",
          *(["-f", "lavfi", "-i", f"sine=r=44100:d={audio_seconds or seconds}", "-c:a", "aac"] if audio else []),
          *(["-vf", f"drawbox=color=white:t=fill:enable='gte(t,{tail_at})'"] if tail_at is not None else []),
-         "-c:v", "libx264", "-threads", "1", str(path)],
+         "-c:v", "libx264", "-threads", "1", "-color_range", "tv", "-colorspace", "bt709",
+         "-color_trc", "bt709", "-color_primaries", "bt709", str(path)],
         check=True, timeout=12,
     )
 
@@ -227,6 +228,16 @@ class ContinuousTests(unittest.TestCase):
                     wait_state(lambda s: Path(s["current"]["file"]).name == welcome
                                and s["current"].get("onAir"))
                     wait_state(lambda s: Path(s["current"]["file"]).name == "B.mp4" and s["current"].get("onAir"))
+                    for filename in ("stream-preview-portrait.jpg",) if portrait_only else (
+                        "stream-preview.jpg", "stream-preview-portrait.jpg"
+                    ):
+                        preview = root / "out" / filename
+                        wait_state(lambda _: preview.exists() and preview.stat().st_size > 0)
+                        image = json.loads(subprocess.check_output([
+                            "ffprobe", "-v", "error", "-select_streams", "v:0",
+                            "-show_entries", "stream=codec_name,color_range", "-of", "json", str(preview),
+                        ], timeout=5))
+                        self.assertEqual(image["streams"], [{"codec_name": "mjpeg", "color_range": "pc"}])
                     bookmark = json.loads((root / "etc/playlist-state.json").read_text())
                     self.assertEqual(Path(bookmark["file"]).name, "A.mp4")
                     self.assertTrue(all(proc.poll() is None for proc in receivers), "A boundary disconnected RTMP")

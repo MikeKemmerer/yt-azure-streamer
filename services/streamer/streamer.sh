@@ -789,27 +789,28 @@ prepare_clip() {
   # --- Build filter_complex and output args based on active streams ---
   OUTPUT_ARGS=()
   local land_preview="$PREVIEW_LANDSCAPE" port_preview="$PREVIEW_PORTRAIT"
-  local -a preview_flags=()
+  # JPEG requires full-range YUV even when the stream uses limited range.
+  local -a preview_flags=(-c:v mjpeg -threads:v 1 -pix_fmt yuvj420p -color_range pc)
   if [[ -n "$CLIP_DIR" ]]; then
     land_preview="$CLIP_DIR/land.jpg" port_preview="$CLIP_DIR/port.jpg"
-    preview_flags=(-atomic_writing 1)
+    preview_flags+=(-atomic_writing 1)
   fi
 
   if [[ "$STREAM_LANDSCAPE" == true && "$STREAM_PORTRAIT" == true ]]; then
     if [[ "$CURRENT_INTERSTITIAL" == true ]]; then
       FILTER_COMPLEX="[0:v]${CLIP_LAND},split=2[land][prev_land_src];\
-[prev_land_src]fps=${PREVIEW_FPS},scale=640:-2[preview_land];\
+[prev_land_src]fps=${PREVIEW_FPS},scale=640:-2:out_range=full[preview_land];\
 [${PORTRAIT_INPUT}:v]${CLIP_PORT},split=2[portrait][prev_port_src];\
-[prev_port_src]fps=${PREVIEW_FPS},scale=-2:480[preview_port];\
+[prev_port_src]fps=${PREVIEW_FPS},scale=-2:480:out_range=full[preview_port];\
 ${AUDIO_FILTER};[audio]asplit=2[audio_land][audio_port]"
     else
       # Dual output: scale before split, watermark on landscape branch only
       FILTER_COMPLEX="[0:v]${COMMON_VF_STRING}split=3[land_src][port_src][prev_land_src];\
 [land_src]${LAND_FRAME}${LANDSCAPE_WM_CHAIN}[land];\
-[prev_land_src]${LAND_FRAME}fps=${PREVIEW_FPS},scale=640:-2[preview_land];\
+[prev_land_src]${LAND_FRAME}fps=${PREVIEW_FPS},scale=640:-2:out_range=full[preview_land];\
 [port_src]${PORT_GEOMETRY}${PORTRAIT_BRANDING}${PORTRAIT_TITLE_OVERLAYS}${PORTRAIT_HUD},\
 split=2[portrait][prev_port_src];\
-[prev_port_src]fps=${PREVIEW_FPS},scale=-2:480[preview_port];\
+[prev_port_src]fps=${PREVIEW_FPS},scale=-2:480:out_range=full[preview_port];\
 ${AUDIO_FILTER};\
 [audio]asplit=2[audio_land][audio_port]"
     fi
@@ -839,7 +840,7 @@ ${AUDIO_FILTER};\
     LAND_FILTER="${LANDSCAPE_VF_STRING:-}"
     if [[ -n "$LAND_FRAME" ]]; then LAND_FILTER="${COMMON_VF_STRING}${LAND_FRAME}${LANDSCAPE_WM_CHAIN},"; fi
     if [[ "$CURRENT_INTERSTITIAL" == true ]]; then LAND_FILTER="${CLIP_LAND},"; fi
-    FILTER_COMPLEX="[0:v]${LAND_FILTER}split=2[stream][prev];[prev]fps=${PREVIEW_FPS},scale=640:-2[preview];${AUDIO_FILTER}"
+    FILTER_COMPLEX="[0:v]${LAND_FILTER}split=2[stream][prev];[prev]fps=${PREVIEW_FPS},scale=640:-2:out_range=full[preview];${AUDIO_FILTER}"
     OUTPUT_ARGS+=(
       -map "[stream]" -map "[audio]"
       -c:v libx264 -preset veryfast -r "$OUTPUT_FPS" -fps_mode cfr
@@ -861,7 +862,7 @@ ${AUDIO_FILTER};\
     fi
     FILTER_COMPLEX="[0:v]${PORT_FILTER},\
 split=2[portrait][prev_port];\
-[prev_port]fps=${PREVIEW_FPS},scale=-2:480[preview];\
+[prev_port]fps=${PREVIEW_FPS},scale=-2:480:out_range=full[preview];\
 ${AUDIO_FILTER}"
     OUTPUT_ARGS+=(
       -map "[portrait]" -map "[audio]"
@@ -1107,6 +1108,9 @@ os.replace(temporary, '$NOW_FILE')
   elif [[ $FFMPEG_STATUS -ne 0 ]]; then
     if [[ ! -f "$STOP_SIGNAL" && ! -f "$RESTART_SIGNAL" ]]; then
       echo "  ERROR: ffmpeg exited with status $FFMPEG_STATUS — retrying the same video in 10 seconds"
+      if [[ "${CONTROL_ENABLED:-false}" == true ]]; then
+        playback_control encoder-failed --exit-status "$FFMPEG_STATUS" || true
+      fi
       sleep 10
       continue
     fi

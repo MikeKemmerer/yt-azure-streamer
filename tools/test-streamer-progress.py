@@ -4,6 +4,7 @@
 import json
 import os
 import select
+import socket
 import subprocess
 import tempfile
 import time
@@ -15,6 +16,35 @@ HELPER = Path(__file__).resolve().parents[1] / "services/streamer/streamer-contr
 
 
 class ProgressTests(unittest.TestCase):
+    def test_audio_only_progress_is_not_an_on_air_signal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            receiver = subprocess.Popen([
+                "python3", str(HELPER), "telemetry", "--run", directory, "--etc", directory,
+                "--generation", "fixture",
+            ], stdout=subprocess.PIPE, text=True)
+            try:
+                self.assertTrue(select.select([receiver.stdout], [], [], 5)[0])
+                address = ("127.0.0.1", int(receiver.stdout.readline()))
+                progress = root / "streamer-progress.json"
+                on_air = root / "streamer-onair.json"
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+                    sender.sendto(b"frame=0\nout_time_us=12000000\nspeed=1x\nprogress=continue\n", address)
+                    sender.sendto(b"frame=30\nout_time_us=3000000\nspeed=1x\nprogress=continue\n", address)
+                    sender.sendto(b"frame=30\nout_time_us=6000000\nspeed=1x\nprogress=end\n", address)
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    if progress.exists() and json.loads(progress.read_text())["end"]:
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(json.loads(on_air.read_text())["elapsed"], 1)
+                self.assertEqual(json.loads(progress.read_text())["elapsed"], 1)
+                self.assertFalse((root / "playback-resume.json").exists(), "no active clip means no checkpoint")
+            finally:
+                receiver.terminate()
+                receiver.wait(timeout=5)
+                receiver.stdout.close()
+
     def test_portrait_time_is_below_square_and_widescreen_video_and_advances(self):
         source = (HELPER.parent / "streamer.sh").read_text()
         geometry = source[source.index("  INPUT_SIZE=$(ffprobe"):source.index("  # Build video filter chain", source.index("  INPUT_SIZE=$(ffprobe"))]

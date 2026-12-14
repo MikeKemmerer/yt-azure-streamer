@@ -2,6 +2,7 @@
 """Keep one FLV/RTMP publisher alive while the player starts successive encoders."""
 
 import argparse
+from collections import deque
 import os
 from pathlib import Path
 import select
@@ -10,6 +11,7 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 
 
@@ -110,6 +112,8 @@ class Publisher:
         self.next_ms = 0
         self.next_track = {}
         self.last_source = None
+        self.errors = deque(maxlen=6)
+        self.error_reader = None
 
     def start(self):
         self.process = subprocess.Popen(
@@ -118,11 +122,39 @@ class Publisher:
              "-map", "0:v:0", "-map", "0:a:0", "-c", "copy", "-flush_packets", "1",
              "-flvflags", "no_duration_filesize+no_sequence_end", "-rw_timeout", "10000000",
              "-f", "flv", self.target],
-            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, bufsize=0,
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, bufsize=0,
         )
+        self.error_reader = threading.Thread(target=self.read_errors, daemon=True)
+        self.error_reader.start()
         os.set_blocking(self.process.stdin.fileno(), False)
         self.clock = time.monotonic()
         self.write(FLV_HEADER)
+
+    def read_errors(self):
+        # Do not log FFmpeg's raw error text: it can contain the stream key.
+        with self.process.stderr as pipe:
+            while line := pipe.readline():
+                line = line.lower()
+                for phrase, reason in (
+                    (b"badname", "ingest rejected the stream name"),
+                    (b"invalid stream key", "ingest rejected the stream key"),
+                    (b"authorization", "ingest authorization failed"),
+                    (b"server error", "RTMP server returned an error"),
+                    (b"handshake", "RTMP handshake failed"),
+                    (b"operation not permitted", "publisher operation not permitted"),
+                    (b"already publishing", "stream is already being published"),
+                    (b"connection refused", "ingest connection refused"),
+                    (b"connection reset", "ingest connection reset"),
+                    (b"error opening output", "could not open RTMP output"),
+                    (b"input/output error", "publisher I/O error"),
+                    (b"connection timed out", "ingest connection timed out"),
+                    (b"invalid data found", "publisher could not read FLV input"),
+                    (b"invalid argument", "invalid FLV stream or publisher option"),
+                    (b"dimensions not set", "missing video dimensions"),
+                    (b"could not write header", "could not write RTMP header"),
+                ):
+                    if phrase in line and reason not in self.errors:
+                        self.errors.append(reason)
 
     def write(self, data):
         pipe = self.process.stdin.fileno()
@@ -159,6 +191,11 @@ class Publisher:
             except subprocess.TimeoutExpired:
                 self.process.kill()
                 self.process.wait()
+            self.error_reader.join(timeout=1)
+            if self.process.returncode:
+                details = ", ".join(self.errors)
+                print(f"RTMP publisher exited ({self.process.returncode}){': ' + details if details else ''}",
+                      file=sys.stderr, flush=True)
 
 
 def serve(args, target):

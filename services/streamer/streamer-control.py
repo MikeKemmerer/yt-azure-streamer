@@ -500,10 +500,16 @@ class Controller:
         if sample.get("generation") != state["current"].get("generation"):
             return
         state["current"]["onAir"] = True
+        state["current"].pop("encoderExitStatus", None)
         for action in state["actions"]:
             if action["id"] == state["current"].get("actionId"):
                 action["status"] = "applied"
                 action["at"] = time.time()
+        self.save(state)
+
+    def encoder_failed(self, status):
+        state = read_json(self.state_file)
+        state["current"]["encoderExitStatus"] = status
         self.save(state)
 
     def launched(self, pid, telemetry_pid=0):
@@ -708,6 +714,8 @@ class Controller:
         sample = {}
         announced = False
         checkpoint_at = 0
+        last_frame = 0
+        last_elapsed = 0
         buffered = ""
         while True:
             buffered += receiver.recv(4096).decode("utf-8", errors="replace")
@@ -715,15 +723,16 @@ class Controller:
             buffered = lines.pop()[-4096:]
             for line in lines:
                 key, separator, value = line.strip().partition("=")
-                if not separator or key not in ("out_time_us", "speed", "progress"):
+                if not separator or key not in ("frame", "out_time_us", "speed", "progress"):
                     continue
                 sample[key] = value
                 if key != "progress":
                     continue
                 try:
+                    frame = int(sample.get("frame", "0"))
                     seconds = max(0, float(sample.get("out_time_us", 0)) / 1_000_000)
                     speed = float(sample.get("speed", "0").rstrip("x"))
-                    if not seconds or not math.isfinite(seconds) or not math.isfinite(speed):
+                    if frame <= 0 or not seconds or not math.isfinite(seconds) or not math.isfinite(speed):
                         sample = {}
                         continue
                     if staged:
@@ -732,8 +741,12 @@ class Controller:
                             sample = {}
                             continue
                         staged = False
+                    # The mux clock can run ahead on audio; video is encoded at 30 fps CFR.
+                    if frame > last_frame:
+                        last_elapsed = max(last_elapsed, min(seconds, frame / 30))
+                        last_frame = frame
                     data = {
-                        "generation": generation, "elapsed": seconds,
+                        "generation": generation, "elapsed": last_elapsed,
                         "speed": speed, "at": time.time(), "end": value == "end",
                     }
                     atomic_json(self.progress_file, data)
@@ -753,7 +766,7 @@ class Controller:
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("operation", choices=("init", "command", "lock-next", "prepare", "launched", "confirm", "next", "lookahead", "prefetch", "overlay", "telemetry", "wrap", "title", "checkpoint", "complete", "offset", "interstitial-library"))
+    parser.add_argument("operation", choices=("init", "command", "lock-next", "prepare", "launched", "confirm", "encoder-failed", "next", "lookahead", "prefetch", "overlay", "telemetry", "wrap", "title", "checkpoint", "complete", "offset", "interstitial-library"))
     parser.add_argument("--text", default="")
     parser.add_argument("--width", type=int, default=40)
     parser.add_argument("--lines", type=int, choices=(2, 3), default=3)
@@ -763,6 +776,7 @@ def main():
     parser.add_argument("--index", type=int, default=0)
     parser.add_argument("--owner", type=int, default=os.getppid())
     parser.add_argument("--encoder-pid", type=int)
+    parser.add_argument("--exit-status", type=int)
     parser.add_argument("--telemetry-pid", type=int, default=0)
     parser.add_argument("--video-dir")
     parser.add_argument("--generation")
@@ -799,6 +813,10 @@ def main():
         controller.lock_next()
     elif args.operation == "confirm":
         controller.confirm()
+    elif args.operation == "encoder-failed":
+        if args.exit_status is None or not 1 <= args.exit_status <= 255:
+            parser.error("encoder-failed requires --exit-status between 1 and 255")
+        controller.encoder_failed(args.exit_status)
     elif args.operation == "launched":
         controller.launched(args.encoder_pid, args.telemetry_pid)
     elif args.operation in ("next", "lookahead"):

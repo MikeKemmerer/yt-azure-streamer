@@ -239,6 +239,19 @@ class QueueTests(unittest.TestCase):
                          [self.files[3], self.files[0], self.files[1]])
         self.assertEqual(json.loads(bookmark.read_text())["last_file"], "A.mp4")
 
+    def test_encoder_failure_is_retained_until_a_retry_goes_on_air(self):
+        self.actor.init(0, os.getpid(), str(self.media))
+        generation = self.actor.prepare()
+        self.actor.encoder_failed(234)
+        retry = self.actor.prepare()
+        self.assertEqual(control.read_json(self.actor.state_file)["current"]["encoderExitStatus"], 234)
+        control.atomic_json(self.actor.onair_file, {"generation": generation})
+        self.actor.confirm()
+        self.assertEqual(control.read_json(self.actor.state_file)["current"]["encoderExitStatus"], 234)
+        control.atomic_json(self.actor.onair_file, {"generation": retry})
+        self.actor.confirm()
+        self.assertNotIn("encoderExitStatus", control.read_json(self.actor.state_file)["current"])
+
     def test_resumed_request_does_not_change_ordinary_bookmark_or_repeat_request(self):
         self.actor.init(3, os.getpid(), str(self.media))
         self.checkpoint(ordinary=False)
