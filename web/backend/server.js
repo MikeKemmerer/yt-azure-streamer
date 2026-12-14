@@ -24,6 +24,9 @@ const STATE_FILE = '/etc/yt/playlist-state.json';
 const NOW_FILE = '/run/streamer-now.json';
 const RUNTIME_PLAYLIST_FILE = '/run/streamer-playlist.json';
 const INTERSTITIAL_CONFIG = '/etc/yt/interstitials.json';
+const YOUTUBE_OWNER = '/run/streamer-youtube-owner.json';
+const YOUTUBE_STOP_TIME = '/run/streamer-youtube-stop-time.json';
+const YOUTUBE_CANCEL_RESUME = '/run/streamer-youtube-cancel-resume.json';
 const PREVIEW_FILE = '/opt/yt/web/frontend/stream-preview.jpg';
 const MODE_FILE = '/etc/yt/mode';
 const LOCAL_CONF = '/etc/yt/local.conf';
@@ -231,11 +234,12 @@ function youtubePreview(schedule, now = Date.now() / 1000) {
   const enabled = schedule.scheduleSource === 'youtube';
   const cache = readJsonFile('/etc/yt/youtube-schedule.json');
   const sync = readJsonFile('/etc/yt/youtube-sync-status.json');
-  const controlState = readJsonFile('/run/streamer-youtube-owner.json');
+  const controlState = readJsonFile(YOUTUBE_OWNER);
   const owner = controlState?.owner;
   const policy = readJsonFile('/etc/yt/youtube-local.json');
   const ownedEvents = Array.isArray(owner?.events) ? owner.events : [];
-  const deadline = ownedEvents.length ? Math.min(...ownedEvents.map(event => event.end)) : null;
+  const deadline = currentStopTime(controlState, now)?.effectiveAt ??
+    (ownedEvents.length ? Math.min(...ownedEvents.map(event => event.end)) : null);
   const manualManaged = readMode() === 'local' && provider === 'yt-dlp' &&
     policy?.rolloverEnabled === true && policy?.controlManual === true;
   const owned = Number.isFinite(deadline) && (!fs.existsSync('/run/streamer-manual-override') || manualManaged) ? {
@@ -260,7 +264,8 @@ function youtubePreview(schedule, now = Date.now() / 1000) {
     end: Number.isFinite(event.end) ? new Date(event.end * 1000).toISOString() : null,
     lifecycle: event.status,
     errors: Array.isArray(event.errors) ? event.errors.map(String) : ['Invalid cached event'],
-    eligible: enabled && fresh && !event.errors?.length && event.status === 'ready' && event.end > now && now - event.start <= 600
+    eligible: enabled && fresh && Array.isArray(event.errors) && !event.errors.length && event.status === 'ready' &&
+      Number.isFinite(event.start) && event.end > Math.max(now, event.start) && !Object.hasOwn(cache.terminal || {}, event.id)
   }));
   return {
     available: readMode() === 'local',
@@ -529,6 +534,16 @@ function readJsonFile(filename) {
   try { return JSON.parse(fs.readFileSync(filename, 'utf8')); } catch { return null; }
 }
 
+function currentStopTime(state, now) {
+  const stop = state?.stopTime;
+  const observed = state?.decision?.observedAt;
+  if (!state?.owner?.events?.length || state.owner.stopping || state.handoff ||
+      !Number.isFinite(observed) || observed > now || now - observed > 75 ||
+      typeof stop?.scope !== 'string' || !Number.isFinite(stop.effectiveAt) ||
+      !Number.isFinite(stop.defaultAt) || !Number.isFinite(stop.maximumAt)) return null;
+  return stop;
+}
+
 function validInterstitialSettings(value) {
   return value && typeof value.enabled === 'boolean' &&
     Number.isInteger(value.intervalMinutes) && value.intervalMinutes >= 1 && value.intervalMinutes <= 1440 &&
@@ -647,6 +662,24 @@ function playbackHealth(current, sample, now, history = {}, processes = {}) {
 }
 
 const healthHistory = {};
+function churchPauseScope(serviceState) {
+  if (serviceState !== 'inactive') return null;
+  const state = readJsonFile(YOUTUBE_OWNER);
+  const handoff = state?.handoff;
+  const age = Date.now() / 1000 - state?.decision?.observedAt;
+  if (!state?.owner?.events?.length || state.decision?.command !== 'HOLD' ||
+      !(age >= 0 && age <= 90) ||
+      handoff?.reason !== 'church' || !Number.isFinite(handoff.disconnectedAt) ||
+      !Array.isArray(handoff.ids) || !handoff.ids.length || handoff.completed?.length ||
+      fs.existsSync('/run/streamer-manual-stop') || fs.existsSync(QUEUE_HOLD) || readMode() !== 'local') return null;
+  const schedule = readSchedule();
+  const policy = readJsonFile('/etc/yt/youtube-local.json');
+  if (schedule.scheduleSource !== 'youtube' || schedule.youtube?.provider !== 'yt-dlp' ||
+      policy?.rolloverEnabled !== true || policy.resumeChurchLive !== true) return null;
+  const scope = [handoff.disconnectedAt, [...handoff.ids].sort()];
+  return JSON.stringify(readJsonFile(YOUTUBE_CANCEL_RESUME)) === JSON.stringify(scope) ? null : scope;
+}
+
 function streamerSnapshot(props, probe = false) {
   const active = props.ActiveState === 'active';
   const control = active ? readControlState() : null;
@@ -680,6 +713,7 @@ function streamerSnapshot(props, probe = false) {
     },
     stopPending: fs.existsSync('/run/streamer-stop-after-current'),
     queueHold: fs.existsSync(QUEUE_HOLD),
+    churchPauseScope: churchPauseScope(props.ActiveState),
     progress: null, playbackHealth: { status: props.ActiveState === 'inactive' ? 'stopped' : 'unknown' },
     queue: {
       ready: !!control, session: control ? control.session : null,
@@ -765,7 +799,9 @@ function buildDiagnostics(input, now = Date.now() / 1000) {
   if (flags.manualStop || flags.queueHold) {
     expected = 'stopped'; reason = flags.queueHold ? 'Queue hold' : 'Manually stopped';
   } else if (church) {
-    expected = 'stopped'; reason = 'Paused for church; waiting for kiosk failover';
+    expected = 'stopped';
+    reason = player.churchPauseScope ? 'Paused for church; waiting for kiosk failover' :
+      'Waiting for church to finish; scheduled playback is on hold';
   } else if (waiting || owned?.stopping) {
     expected = 'stopped'; reason = state.handoff?.reason === 'church' ?
       'Church pause cleared; waiting for safe broadcast resumption' : 'Waiting for broadcast completion or replacement';
@@ -800,20 +836,29 @@ function buildDiagnostics(input, now = Date.now() / 1000) {
       telemetry_pid: input.control?.current?.telemetryPid || null, telemetry_start: input.control?.current?.telemetryStart || null });
   const probeFields = {
     storage: ['available_count', 'saved_enabled_count', 'read_bytes', 'remote_roundtrip_verified', 'selection_source', 'total_bytes'],
+    interstitials: ['mount_point', 'available_count', 'read_bytes', 'remote_roundtrip_verified'],
     resources: ['load_1m', 'cpu_cores', 'uptime_seconds', 'memory_available_mb', 'memory_total_mb', 'disk_available_bytes',
       'disk_total_bytes', 'disk_used_bytes',
       'disk_available_percent', 'temperature_c'],
     auth: ['mode', 'expires_at', 'days_remaining']
   };
-  for (const id of ['storage', 'resources', 'auth']) {
+  for (const id of Object.keys(probeFields)) {
+    if (id === 'interstitials' && !probes?.[id] && !input.interstitialMountConfigured) continue;
     const value = probes?.[id] || {};
-    component(id, probeFresh ? value.severity || 'unknown' : 'unknown', value.reason || `${id} probe unavailable`,
+    const observed = id === 'interstitials' && !probes?.[id] ? null : probes?.observed_at;
+    const fallback = id === 'interstitials' ? 'Interstitial storage probe unavailable' : `${id} probe unavailable`;
+    component(id, probeFresh ? value.severity || 'unknown' : 'unknown', value.reason || fallback,
       Object.fromEntries(probeFields[id].filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]])),
-      probes?.observed_at, 120);
+      observed, 120);
   }
   components.storage.mount = probes?.storage_mount ? {
     mounted: probes.storage_mount.mounted === true, required: probes.storage_mount.required === true
   } : null;
+  if (components.interstitials) {
+    const mount = probes?.interstitials?.mount;
+    components.interstitials.mount_point ??= '/mnt/interstitials';
+    components.interstitials.mount = mount ? { mounted: mount.mounted === true, required: mount.required === true } : null;
+  }
   components.storage.upcoming_count = input.control?.upcoming?.length ?? null;
   components.storage.explicit_empty = input.control?.explicitEmpty === true;
   const required = mode === 'local' ? ['scheduler.service', 'web-backend.service', 'caddy.service',
@@ -830,6 +875,10 @@ function buildDiagnostics(input, now = Date.now() / 1000) {
   const calendarReady = !calendarRequired || (calendar?.ok && calendarAge !== null && calendar.fetchedAt <= now && calendarAge <= 180);
   const weeklyFresh = weekly && weekly.observedAt <= now && age(weekly.observedAt) <= 90;
   const schedulingReady = source !== 'youtube' ? weeklyFresh : youtube.fresh && calendarReady && decisionFresh;
+  const stopTime = source === 'youtube' ? currentStopTime(state, now) : null;
+  const deadline = stopTime?.effectiveAt ?? (owned?.events?.length ? Math.min(...owned.events.map(event => event.end)) : null);
+  const pendingStop = stopTime && input.stopRequest?.scope === stopTime.scope &&
+    input.stopRequest.id !== stopTime.requestId;
   component('scheduling', schedulingReady ? 'ok' : 'unknown',
     source !== 'youtube' ? weeklyFresh ? 'Weekly scheduler observation fresh' : 'Weekly scheduler observation unavailable or stale' :
       !calendarReady ? 'Local church calendar unavailable or stale' : !decisionFresh ? 'Scheduler decision unavailable or stale' :
@@ -850,7 +899,14 @@ function buildDiagnostics(input, now = Date.now() / 1000) {
         start: event.start, end: event.end, lifecycle: event.lifecycle, errors: event.errors })),
       broadcast_ids: owned?.events?.map(event => event.id) || [],
       live_started_at: iso(owned?.events?.[0]?.liveStart),
-      deadline_at: iso(owned?.events?.length ? Math.min(...owned.events.map(event => event.end)) : null),
+      deadline_at: iso(deadline),
+      stop_override_at: iso(stopTime?.overrideAt),
+      ...(stopTime && player.active ? { stop_time: {
+        scope: stopTime.scope, defaultAt: stopTime.defaultAt, maximumAt: stopTime.maximumAt,
+        effectiveAt: stopTime.effectiveAt, overrideAt: stopTime.overrideAt ?? null,
+        editable: stopTime.editable === true && stopTime.effectiveAt > now && !flags.manualStop && !flags.queueHold,
+        pending: !!pendingStop
+      } } : {}),
       decision: decisionFresh ? state.decision.command : null,
       decision_observed_at: iso(state.decision?.observedAt),
       weekly_observed_at: iso(weekly?.observedAt),
@@ -862,11 +918,10 @@ function buildDiagnostics(input, now = Date.now() / 1000) {
     components.scheduling.reason += '; Studio acknowledgement blocks new automatic starts';
   }
   const next = (youtube.events || []).filter(event => youtube.fresh && event.eligible === true &&
-    !state.suppressed?.[event.id] && event.lifecycle === 'ready' && event.start && Date.parse(event.start) / 1000 > now)
+    !state.suppressed?.[event.id] && event.lifecycle === 'ready' && event.start)
     .sort((a, b) => Date.parse(a.start) - Date.parse(b.start))[0];
   const nextChurch = calendarRequired ? (calendar?.windows || []).map(window => window.start).filter(start => start > now)
     .sort((a, b) => a - b)[0] : null;
-  const deadline = owned?.events?.length ? Math.min(...owned.events.map(event => event.end)) : null;
   const nextAction = expected === 'running' && Number.isFinite(deadline) ?
     { action: nextChurch && nextChurch < deadline ? 'church_pause' : 'stop_at_deadline', at: iso(nextChurch && nextChurch < deadline ? nextChurch : deadline) } :
     church ? { action: 'wait_for_kiosk_failover', at: null } :
@@ -887,13 +942,14 @@ function buildDiagnostics(input, now = Date.now() / 1000) {
 let diagnosticProbes = null;
 let diagnosticProbeBusy = false;
 let diagnosticSnapshot = null;
+let youtubeScheduleCheckPending = false;
 function refreshDiagnosticProbes() {
   if (diagnosticProbeBusy) return;
   diagnosticProbeBusy = true;
   const helper = fs.existsSync('/usr/local/bin/streamer-diagnostics.py') ? '/usr/local/bin/streamer-diagnostics.py' :
     path.join(__dirname, '..', '..', 'services', 'streamer', 'streamer-diagnostics.py');
   execFile('python3', [helper, '--video-dir', VIDEO_DIR, '--mode', readMode()],
-    { timeout: 8000, maxBuffer: 131072 }, (error, stdout) => {
+    { timeout: 11000, maxBuffer: 131072 }, (error, stdout) => {
       diagnosticProbeBusy = false;
       try {
         const value = JSON.parse(stdout);
@@ -909,7 +965,7 @@ function refreshDiagnostics(callback) {
     const policy = mode === 'local' ? readJsonFile('/etc/yt/youtube-local.json') || {} : {};
     diagnosticSnapshot = buildDiagnostics({
       player: streamerSnapshot(props), youtube: youtubePreview(schedule),
-      state: readJsonFile('/run/streamer-youtube-owner.json') || {},
+      state: readJsonFile(YOUTUBE_OWNER) || {}, stopRequest: readJsonFile(YOUTUBE_STOP_TIME),
       control: readControlState(), calendar: mode === 'local' ? readJsonFile('/etc/yt/youtube-calendar.json') : null,
       sample: readJsonFile(PROGRESS_FILE),
       weekly: readJsonFile('/run/streamer-scheduler-observation.json'),
@@ -917,6 +973,7 @@ function refreshDiagnostics(callback) {
       flags: { manualStop: fs.existsSync('/run/streamer-manual-stop'),
         manualOverride: fs.existsSync('/run/streamer-manual-override'), queueHold: fs.existsSync(QUEUE_HOLD) },
       probes: diagnosticProbes, mode, source: schedule.scheduleSource || 'weekly',
+      interstitialMountConfigured: fs.existsSync('/etc/yt/blobfuse2/interstitials.yaml'),
       calendarRequired: !!policy.calendarUrl, resumeChurchLive: policy.resumeChurchLive,
       studioConfirmed: schedule.youtube?.manualStudioChecks
     });
@@ -1088,7 +1145,6 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    // ─── GET /api/settings ─────────────────────────────────────────
     if (req.method === 'GET' && req.url === '/api/interstitials') {
       const available = await listInterstitialClips();
       const saved = readJsonFile(INTERSTITIAL_CONFIG);
@@ -1111,6 +1167,7 @@ const server = http.createServer(async (req, res) => {
       return jsonResponse(res, 200, { enabled, intervalMinutes, clips });
     }
 
+    // ─── GET /api/settings ─────────────────────────────────────────
     if (req.method === 'GET' && req.url === '/api/settings') {
       const schedule = readSchedule();
       jsonResponse(res, 200, {
@@ -1271,6 +1328,60 @@ const server = http.createServer(async (req, res) => {
         jsonResponse(res, 200, streamerSnapshot(props, true));
       });
       return;
+    }
+
+    if (req.method === 'PUT' && req.url === '/api/streamer/stop-time') {
+      const body = await readBody(req);
+      let request;
+      try { request = JSON.parse(body); } catch {
+        return jsonResponse(res, 400, { error: 'Invalid JSON' });
+      }
+      if (!request || typeof request.scope !== 'string' ||
+          (request.stopAt !== null && !Number.isSafeInteger(request.stopAt))) {
+        return jsonResponse(res, 400, { error: 'Supply the current broadcast and a valid stop time.' });
+      }
+      const schedule = readSchedule();
+      const state = readJsonFile(YOUTUBE_OWNER);
+      const now = Date.now() / 1000;
+      const stop = currentStopTime(state, now);
+      if (readMode() !== 'local' || schedule.scheduleSource !== 'youtube' ||
+          schedule.youtube?.provider !== 'yt-dlp' || readJsonFile('/etc/yt/youtube-local.json')?.rolloverEnabled !== true ||
+          !stop?.editable ||
+          stop.scope !== request.scope || stop.effectiveAt <= now || fs.existsSync(QUEUE_HOLD) ||
+          fs.existsSync('/run/streamer-manual-stop') || !isStreamerActive()) {
+        return jsonResponse(res, 409, { error: 'No editable cutoff for this broadcast. Check the current schedule status.' });
+      }
+      if (request.stopAt === null && stop.defaultAt <= now) {
+        return jsonResponse(res, 409, { error: 'The automatic cutoff has passed. Set a new time or use Stop now.' });
+      }
+      if (request.stopAt !== null && (request.stopAt <= now || request.stopAt > stop.maximumAt)) {
+        return jsonResponse(res, 400, { error: 'Choose a future time no later than the latest allowed cutoff.' });
+      }
+      writeAtomic(YOUTUBE_STOP_TIME, JSON.stringify({
+        id: randomUUID(), scope: stop.scope, stopAt: request.stopAt
+      }));
+      diagnosticSnapshot = null;
+      return jsonResponse(res, 202, { ok: true, pending: true });
+    }
+
+    if (req.method === 'POST' && req.url === '/api/streamer/cancel-resume') {
+      let request;
+      try { request = JSON.parse(await readBody(req)); } catch {
+        return jsonResponse(res, 400, { error: 'Invalid JSON' });
+      }
+      let serviceState;
+      try {
+        serviceState = execFileSync('systemctl', ['show', '-p', 'ActiveState', '--value', 'streamer.service'],
+          { timeout: 4000 }).toString().trim();
+      } catch {
+        return jsonResponse(res, 503, { error: 'Current playback status unavailable. Try again when it is visible.' });
+      }
+      const scope = churchPauseScope(serviceState);
+      if (!scope || JSON.stringify(request?.scope) !== JSON.stringify(scope)) {
+        return jsonResponse(res, 409, { error: 'This broadcast is no longer paused. Check the current playback status.' });
+      }
+      writeAtomic(YOUTUBE_CANCEL_RESUME, JSON.stringify(scope));
+      return jsonResponse(res, 202, { ok: true, pending: true });
     }
 
     // ─── POST /api/streamer/start ──────────────────────────────────
@@ -1436,6 +1547,45 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'GET' && req.url === '/api/schedule/youtube') {
       return jsonResponse(res, 200, youtubePreview(readSchedule()));
+    }
+
+    if (req.method === 'POST' && req.url === '/api/schedule/youtube/refresh') {
+      if (readMode() !== 'local' || readSchedule().scheduleSource !== 'youtube') {
+        return jsonResponse(res, 409, { error: 'Manual discovery is available only with on-prem YouTube scheduling enabled.' });
+      }
+      if (youtubeScheduleCheckPending) {
+        return jsonResponse(res, 409, { error: 'A schedule check is already in progress.' });
+      }
+      const previous = readJsonFile('/etc/yt/youtube-sync-status.json');
+      if (previous?.retryAt > Date.now() / 1000) {
+        return jsonResponse(res, 429, { error: 'YouTube discovery is cooling down after an error. The automatic timer will retry.' });
+      }
+      youtubeScheduleCheckPending = true;
+      try {
+        const props = await new Promise(resolve => sampleServiceStatus(resolve));
+        if (!props.ActiveState || props.ActiveState === 'unknown') {
+          return jsonResponse(res, 503, { error: 'Could not verify whether the streamer is stopped.' });
+        }
+        if (props.ActiveState !== 'inactive') {
+          return jsonResponse(res, 409, { error: 'The streamer must be stopped before checking the schedule manually.' });
+        }
+        const started = await new Promise(resolve => {
+          execFile('systemctl', ['start', 'youtube-sync.service'], { timeout: 95000 }, error => resolve(!error));
+        });
+        if (!started) return jsonResponse(res, 503, { error: 'The YouTube discovery service did not finish. Check its service log.' });
+        const preview = youtubePreview(readSchedule());
+        const checkedAt = preview.sync?.checkedAt;
+        if (!Number.isFinite(checkedAt) || checkedAt <= (previous?.checkedAt ?? 0)) {
+          return jsonResponse(res, 503, { error: 'No new YouTube check was recorded. Check discovery status and try again later.' });
+        }
+        if (!preview.sync.ok || !preview.fresh || !preview.available || !preview.enabled) {
+          return jsonResponse(res, 503, { error: preview.sync.error || 'Discovery did not produce a current schedule for this configuration.' });
+        }
+        await new Promise(resolve => refreshDiagnostics(resolve));
+        return jsonResponse(res, 200, preview);
+      } finally {
+        youtubeScheduleCheckPending = false;
+      }
     }
 
     // ─── GET /api/schedule ─────────────────────────────────────────

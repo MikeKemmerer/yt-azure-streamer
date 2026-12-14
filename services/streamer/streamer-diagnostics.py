@@ -16,6 +16,10 @@ import time
 from urllib.parse import parse_qs
 
 
+INTERSTITIAL_DIR = "/mnt/interstitials"
+RECORDING_EXTENSIONS = {".mp4", ".mkv", ".mov", ".avi", ".ts", ".flv"}
+
+
 def read_json(path, default=None):
     try:
         return json.loads(path.read_text())
@@ -61,46 +65,84 @@ def expiry_info(text, now):
         return {"severity": "unknown", "reason": "Blob SAS expiry is missing or invalid", "mode": "sas"}
 
 
-def storage_probe(root, run, directory):
+def storage_probe(root, run, directory, interstitial=False):
+    kind = "Interstitial" if interstitial else "Recording"
+    failure = "warn" if interstitial else "error"
+    extensions = {".mp4"} if interstitial else RECORDING_EXTENSIONS
+    lock_name = "interstitials" if interstitial else "storage"
     # The worker retains this lock even if blocked in FUSE after its parent times out.
-    with (run / "streamer-diagnostics-storage.lock").open("a") as lock:
+    with (run / f"streamer-diagnostics-{lock_name}.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return {"severity": "unknown", "reason": "Previous storage probe has not finished"}
+            return {"severity": "unknown", "reason": f"Previous {kind.lower()} storage probe has not finished"}
         files = []
         total_bytes = 0
         with os.scandir(directory) as entries:
             for index, item in enumerate(entries):
                 if index >= 10000:
                     return {"severity": "unknown", "reason": "Storage listing limit reached"}
-                if (Path(item.name).suffix.lower() in {".mp4", ".mkv", ".mov", ".avi", ".ts", ".flv"}
+                if (Path(item.name).suffix.lower() in extensions
                         and item.is_file(follow_symlinks=False)):
                     files.append(item.name)
-                    total_bytes += item.stat(follow_symlinks=False).st_size
+                    if not interstitial:
+                        total_bytes += item.stat(follow_symlinks=False).st_size
         if not files:
+            if interstitial:
+                return {"severity": "ok", "reason": "Interstitial storage is accessible; no MP4 files listed",
+                        "available_count": 0}
             return {"severity": "error", "reason": "No recordings discovered", "available_count": 0, "total_bytes": 0}
-        config = read_json(root / "playlist-config.json", {}) or {}
-        videos = config.get("videos", []) if isinstance(config, dict) else []
-        videos = videos if isinstance(videos, list) else []
-        enabled = [item["file"] for item in videos
-                   if isinstance(item, dict) and item.get("enabled", True) and item.get("file") in files]
+        enabled = []
+        if not interstitial:
+            config = read_json(root / "playlist-config.json", {}) or {}
+            videos = config.get("videos", []) if isinstance(config, dict) else []
+            videos = videos if isinstance(videos, list) else []
+            enabled = [item["file"] for item in videos
+                       if isinstance(item, dict) and item.get("enabled", True) and item.get("file") in files]
         selected = enabled[0] if enabled else files[0]
         descriptor = os.open(Path(directory) / selected, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(descriptor, "rb") as media:
             if not stat.S_ISREG(os.fstat(media.fileno()).st_mode):
-                return {"severity": "error", "reason": "Recording is not a regular file"}
+                return {"severity": failure, "reason": f"{kind} is not a regular file"}
             content = media.read(4096)
             if not content:
-                return {"severity": "error", "reason": "Recording is empty", "available_count": len(files)}
-        return {"severity": "ok", "reason": "Recording read succeeded; may be served by FUSE cache",
-                "available_count": len(files), "saved_enabled_count": len(enabled),
-                "total_bytes": total_bytes,
-                "selection_source": "saved_playlist" if enabled else "directory_scan",
-                "read_bytes": len(content), "remote_roundtrip_verified": False}
+                return {"severity": failure, "reason": f"{kind} is empty", "available_count": len(files)}
+        result = {"severity": "ok", "reason": f"{kind} read succeeded; may be served by FUSE cache",
+                  "available_count": len(files), "read_bytes": len(content), "remote_roundtrip_verified": False}
+        if not interstitial:
+            result.update(saved_enabled_count=len(enabled), total_bytes=total_bytes,
+                          selection_source="saved_playlist" if enabled else "directory_scan")
+        return result
 
 
-def collect(root, run, directory, mode):
+def mounted_paths():
+    return {re.sub(r"\\([0-7]{3})", lambda match: chr(int(match.group(1), 8)), line.split()[4])
+            for line in Path("/proc/self/mountinfo").read_text().splitlines()}
+
+
+def collect_storage(root, run, directory, interstitial=False):
+    kind = "Interstitial" if interstitial else "Recording"
+    option = "--interstitial-worker" if interstitial else "--storage-worker"
+    try:
+        worker = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), option,
+                                   "--root", str(root), "--run", str(run), "--video-dir", directory],
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        try:
+            output, _ = worker.communicate(timeout=3)
+        except subprocess.TimeoutExpired:
+            # Do not wait on a worker stuck uninterruptibly in the mount.
+            worker.kill()
+            worker.stdout.close()
+            worker.poll()
+            return {"severity": "unknown", "reason": f"{kind} storage probe timed out"}
+        if worker.returncode == 0:
+            return json.loads(output)
+    except (OSError, ValueError):
+        pass
+    return {"severity": "unknown", "reason": f"{kind} storage probe unavailable"}
+
+
+def collect(root, run, directory, mode, interstitial_dir=INTERSTITIAL_DIR):
     now = time.time()
     result = {"observed_at": now}
     units = ["streamer.service", "scheduler.service", "web-backend.service", "caddy.service"]
@@ -131,22 +173,34 @@ def collect(root, run, directory, mode):
         except OSError:
             result["auth"] = {"severity": "unknown", "reason": "Blob credential configuration unreadable", "mode": "unknown"}
     try:
-        mounts = Path("/proc/self/mountinfo").read_text().splitlines()
-        mount = next((line for line in mounts if line.split()[4].replace("\\040", " ") == directory), None)
-        mounted = mount is not None
-        result["storage_mount"] = {"mounted": mounted, "required": mode == "azure" or blob_config is not None}
-        if result["storage_mount"]["required"] and not mounted:
-            result["storage"] = {"severity": "error", "reason": "Recording mount is absent"}
+        mounts = mounted_paths()
+    except (OSError, IndexError):
+        mounts = None
+    recording_required = mode == "azure" or blob_config is not None
+    if mounts is None:
+        result["storage"] = {"severity": "unknown", "reason": "Mount observation unavailable"}
+    else:
+        mounted = directory in mounts
+        result["storage_mount"] = {"mounted": mounted, "required": recording_required}
+        result["storage"] = ({"severity": "error", "reason": "Recording mount is absent"}
+                             if recording_required and not mounted else collect_storage(root, run, directory))
+    interstitial_required = (root / "blobfuse2/interstitials.yaml").exists()
+    interstitial_mounted = mounts is not None and interstitial_dir in mounts
+    settings = read_json(root / "interstitials.json")
+    interstitial_enabled = isinstance(settings, dict) and settings.get("enabled") is True
+    if interstitial_required or interstitial_mounted or interstitial_enabled:
+        if mounts is None:
+            observation = {"severity": "unknown", "reason": "Interstitial mount observation unavailable"}
+        elif interstitial_required and not interstitial_mounted:
+            observation = {"severity": "warn", "reason": "Interstitial mount is absent"}
         else:
-            worker = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--storage-worker",
-                                     "--root", str(root), "--run", str(run), "--video-dir", directory],
-                                    capture_output=True, text=True, timeout=3)
-            result["storage"] = json.loads(worker.stdout) if worker.returncode == 0 else {
-                "severity": "error", "reason": "Recording listing or read failed"}
-    except subprocess.TimeoutExpired:
-        result["storage"] = {"severity": "unknown", "reason": "Storage probe timed out"}
-    except (OSError, ValueError, IndexError):
-        result["storage"] = {"severity": "unknown", "reason": "Storage probe unavailable"}
+            observation = collect_storage(root, run, interstitial_dir, interstitial=True)
+            if interstitial_enabled and observation.get("available_count") == 0:
+                observation = {"severity": "warn", "reason": "Interstitials are enabled but no MP4 files are listed",
+                               "available_count": 0}
+        result["interstitials"] = {**observation, "mount_point": interstitial_dir,
+                                   "mount": {"mounted": interstitial_mounted, "required": interstitial_required}
+                                   if mounts is not None else None}
     try:
         memory = dict(re.findall(r"^(MemTotal|MemAvailable):\s+(\d+)", Path("/proc/meminfo").read_text(), re.M))
         disk = os.statvfs("/")
@@ -181,10 +235,17 @@ def main():
     parser.add_argument("--video-dir", required=True)
     parser.add_argument("--mode", choices=["local", "azure"], default="azure")
     parser.add_argument("--storage-worker", action="store_true")
+    parser.add_argument("--interstitial-worker", action="store_true")
     args = parser.parse_args()
     try:
-        data = storage_probe(args.root, args.run, args.video_dir) if args.storage_worker else collect(
-            args.root, args.run, args.video_dir, args.mode)
+        if args.storage_worker or args.interstitial_worker:
+            try:
+                data = storage_probe(args.root, args.run, args.video_dir, args.interstitial_worker)
+            except OSError:
+                data = ({"severity": "warn", "reason": "Interstitial listing or read failed"}
+                        if args.interstitial_worker else {"severity": "error", "reason": "Recording listing or read failed"})
+        else:
+            data = collect(args.root, args.run, args.video_dir, args.mode)
     except Exception:
         data = {"severity": "unknown", "reason": "Diagnostic probe failed"}
     print(json.dumps(data))

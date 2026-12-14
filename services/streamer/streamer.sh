@@ -406,6 +406,7 @@ if [[ "$CONTINUOUS_RTMP" == 1 ]]; then
 fi
 
 prepare_recording() {
+  local display_duration remaining_duration
   BASENAME=$(basename "$VIDEO")
   TITLE="${BASENAME%.*}"  # filename without extension (default)
 
@@ -579,30 +580,30 @@ except: pass
   # Probe video duration and write "now playing" state for the web UI
   DURATION=$(ffprobe -v error -show_entries format=duration \
     -of csv=p=0 "$VIDEO" 2>/dev/null || echo "0")
-  DURATION=${DURATION%%.*}  # truncate to integer seconds
-  [[ "$DURATION" =~ ^[0-9]+$ ]] || DURATION=0
+  [[ "$DURATION" =~ ^[0-9]+([.][0-9]+)?$ ]] || DURATION=0
+  display_duration=${DURATION%%.*}
 
   # Elapsed/duration time display (bottom right)
-  if [[ "${DURATION:-0}" -gt 0 ]]; then
+  if [[ "$display_duration" -gt 0 ]]; then
     # Build time display: MM:SS if duration < 1h, else H:MM:SS
     # Use textfile= instead of text= to avoid filter graph escaping issues entirely.
     # File content is read directly by drawtext — colons/commas are literal.
     TIME_FILE="/tmp/streamer-time.txt"
     if [[ -n "${CLIP_DIR:-}" ]]; then TIME_FILE="$CLIP_DIR/time"; fi
     if [[ -f "$WM_FONT_SANS" ]]; then
-      if [[ "$DURATION" -ge 3600 ]]; then
-        DUR_H=$((DURATION/3600))
-        DUR_M=$(( (DURATION%3600)/60 ))
-        DUR_S=$((DURATION%60))
+      if [[ "$display_duration" -ge 3600 ]]; then
+        DUR_H=$((display_duration/3600))
+        DUR_M=$(( (display_duration%3600)/60 ))
+        DUR_S=$((display_duration%60))
         DUR_FMT=$(printf '%d:%02d:%02d' "$DUR_H" "$DUR_M" "$DUR_S")
         printf '%%{eif:trunc(min(t+%s,%d)/3600):d}:%%{eif:mod(trunc(min(t+%s,%d)/60),60):d:2}:%%{eif:mod(trunc(min(t+%s,%d)),60):d:2} / %s' \
-          "$RESUME_SECONDS" "$DURATION" "$RESUME_SECONDS" "$DURATION" "$RESUME_SECONDS" "$DURATION" "$DUR_FMT" > "$TIME_FILE"
+          "$RESUME_SECONDS" "$display_duration" "$RESUME_SECONDS" "$display_duration" "$RESUME_SECONDS" "$display_duration" "$DUR_FMT" > "$TIME_FILE"
       else
-        DUR_M=$((DURATION/60))
-        DUR_S=$((DURATION%60))
+        DUR_M=$((display_duration/60))
+        DUR_S=$((display_duration%60))
         DUR_FMT=$(printf '%d:%02d' "$DUR_M" "$DUR_S")
         printf '%%{eif:trunc(min(t+%s,%d)/60):d}:%%{eif:mod(trunc(min(t+%s,%d)),60):d:2} / %s' \
-          "$RESUME_SECONDS" "$DURATION" "$RESUME_SECONDS" "$DURATION" "$DUR_FMT" > "$TIME_FILE"
+          "$RESUME_SECONDS" "$display_duration" "$RESUME_SECONDS" "$display_duration" "$DUR_FMT" > "$TIME_FILE"
       fi
       LANDSCAPE_WM+=("drawtext=fontfile=${WM_FONT_SANS}:textfile=${TIME_FILE}:fontsize=h/40:fontcolor=white@0.8:shadowcolor=black@0.6:shadowx=1:shadowy=1:x=w-tw-w/30:y=h-h/20")
     fi
@@ -610,7 +611,7 @@ except: pass
 
   # --- Portrait HUD: time display just below video ---
   PORTRAIT_HUD=""
-  if [[ "$PORT_WATERMARK" == true && "${DURATION:-0}" -gt 0 && -f "$WM_FONT_SANS" ]]; then
+  if [[ "$PORT_WATERMARK" == true && "$display_duration" -gt 0 && -f "$WM_FONT_SANS" ]]; then
     PORTRAIT_HUD=",drawtext=fontfile=${WM_FONT_SANS}:textfile=${TIME_FILE}:fontsize=${PORT_FONT_TIME}:fontcolor=white@0.8:box=1:boxcolor=black@0.6:boxborderw=4:shadowcolor=black@0.6:shadowx=1:shadowy=1:x=w-tw-w/15:y=${PORT_TIME_Y}"
   fi
 
@@ -654,15 +655,21 @@ except: pass
     -show_entries stream=codec_type -of csv=p=0 "$VIDEO" 2>/dev/null || echo "")
 
   EXTRA_INPUTS=()
+  if [[ -z "$HAS_AUDIO" || "$CONTINUOUS_RTMP" == 1 ]]; then
+    remaining_duration=$(python3 -c 'import sys; print(f"{max(0, float(sys.argv[1])-float(sys.argv[2])):.6f}")' "$DURATION" "$RESUME_SECONDS")
+  fi
   if [[ -z "$HAS_AUDIO" ]]; then
     echo "  No audio stream — generating silence"
-    REMAINING_DURATION=$(python3 -c 'import sys; print(max(0, float(sys.argv[1])-float(sys.argv[2])))' "${DURATION:-0}" "$RESUME_SECONDS")
-    EXTRA_INPUTS=("-f" "lavfi" "-t" "$REMAINING_DURATION" "-i" "anullsrc=r=44100:cl=stereo")
+    EXTRA_INPUTS=("-f" "lavfi" "-t" "$remaining_duration" "-i" "anullsrc=r=44100:cl=stereo")
     if [[ "${CONTINUOUS_RTMP:-0}" == 1 ]]; then EXTRA_INPUTS=("${SOURCE_PACE[@]}" "${EXTRA_INPUTS[@]}"); fi
     AUDIO_FILTER="[1:a]aresample=44100:async=1000:first_pts=0[audio]"
   else
-    # Normalize audio loudness to -14 LUFS (YouTube standard) with -1 dBTP true peak
-    AUDIO_FILTER="[0:a:0]${NORMALIZE_AUDIO}[audio]"
+    AUDIO_FILTER="[0:a:0]${NORMALIZE_AUDIO}"
+    if [[ "$CONTINUOUS_RTMP" == 1 ]]; then
+      # Some recordings end their audio track before the last video frames.
+      AUDIO_FILTER+=",apad=whole_dur=${remaining_duration}"
+    fi
+    AUDIO_FILTER+="[audio]"
   fi
 }
 

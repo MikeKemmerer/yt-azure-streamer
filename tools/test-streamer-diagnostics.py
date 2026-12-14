@@ -100,16 +100,63 @@ class DiagnosticsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             self.assertEqual(d.storage_probe(root, root, directory)["severity"], "error")
-            def run(args, **kwargs):
-                if args[0] == "systemctl":
-                    return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
-                self.assertEqual(kwargs["timeout"], 3)
-                raise subprocess.TimeoutExpired(args, 3)
-            with patch.object(d.subprocess, "run", side_effect=run):
+            reply = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+            with patch.object(d.subprocess, "run", return_value=reply), patch.object(d.subprocess, "Popen") as worker:
+                running = worker.return_value
+                running.communicate.side_effect = subprocess.TimeoutExpired([], 3)
                 result = d.collect(root, root, directory, "local")
+                running.communicate.assert_called_once_with(timeout=3)
+                running.kill.assert_called_once()
+                running.wait.assert_not_called()
             self.assertEqual(result["storage"]["severity"], "unknown")
             self.assertIn("timed out", result["storage"]["reason"])
             self.assertIn("observed_at", result)
+
+    def test_interstitial_mount_warns_without_failing_recordings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            recordings = root / "recordings"
+            interstitials = root / "interstitials"
+            for path in (recordings, interstitials, root / "blobfuse2"):
+                path.mkdir()
+            (recordings / "sermon.mp4").write_bytes(b"recording")
+            reply = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+            with patch.object(d.subprocess, "run", return_value=reply), patch.object(d, "mounted_paths") as mounts:
+                mounts.return_value = set()
+
+                def collect():
+                    return d.collect(root, root, str(recordings), "local", str(interstitials))
+
+                self.assertNotIn("interstitials", collect())
+
+                (root / "interstitials.json").write_text('{"enabled":true}')
+                local = collect()
+                self.assertEqual(local["interstitials"]["severity"], "warn")
+                self.assertEqual(local["interstitials"]["mount"], {"mounted": False, "required": False})
+
+                config = root / "blobfuse2/interstitials.yaml"
+                config.write_text("azstorage:\n  sas: never-export")
+                missing = collect()
+                self.assertEqual(missing["storage"]["severity"], "ok")
+                self.assertEqual(missing["interstitials"]["reason"], "Interstitial mount is absent")
+                self.assertNotIn("never-export", json.dumps(missing))
+
+                mounts.return_value = {str(interstitials)}
+                (root / "interstitials.json").unlink()
+                empty = collect()
+                self.assertEqual(empty["interstitials"]["severity"], "ok")
+                self.assertEqual(empty["interstitials"]["available_count"], 0)
+                (interstitials / "welcome-landscape.mp4").write_bytes(b"interstitial" * 1000)
+                (interstitials / "directory-portrait.mp4").mkdir()
+                (interstitials / "link-portrait.mp4").symlink_to(interstitials / "welcome-landscape.mp4")
+                with (root / "streamer-diagnostics-storage.lock").open("a") as lock:
+                    d.fcntl.flock(lock, d.fcntl.LOCK_EX | d.fcntl.LOCK_NB)
+                    healthy = collect()
+                self.assertEqual(healthy["storage"]["severity"], "unknown", "recordings worker must respect its own lock")
+                self.assertEqual(healthy["interstitials"]["severity"], "ok")
+                self.assertEqual(healthy["interstitials"]["available_count"], 1)
+                self.assertEqual(healthy["interstitials"]["read_bytes"], 4096)
+                self.assertEqual(healthy["interstitials"]["mount"], {"mounted": True, "required": True})
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import copy
 import importlib.util
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -117,6 +118,41 @@ class PublicTests(unittest.TestCase):
         self.assertFalse(calls[0][1]["download"])
         self.assertTrue(calls[0][0]["skip_download"])
 
+    def test_upcoming_timestamp_uses_only_the_matching_offline_player(self):
+        item = public_item(start=None)
+        item["timestamp"] = int(NOW) - 86400
+        player = {"videoDetails": {"videoId": item["id"], "channelId": item["channel_id"]},
+                  "playabilityStatus": {"status": "LIVE_STREAM_OFFLINE", "liveStreamability": {
+                      "liveStreamabilityRenderer": {"offlineSlate": {"liveStreamOfflineSlateRenderer": {
+                          "scheduledStartTime": str(int(NOW))}}}}}}
+        def metadata(source, page):
+            client = SimpleNamespace(extract_info=lambda *args, **kwargs: source)
+            manager = unittest.mock.MagicMock()
+            manager.__enter__.return_value = client
+            html = f"<script>var ytInitialPlayerResponse = {json.dumps(page)};</script>"
+            with patch.dict(sys.modules, {"yt_dlp": SimpleNamespace(YoutubeDL=lambda _: manager)}), \
+                    patch.object(sys, "argv", ["worker", "https://www.youtube.com/watch?v=abcdefghijk", "video"]), \
+                    patch.object(yt.urllib.request, "urlopen", return_value=io.BytesIO(html.encode())) as request, \
+                    patch("builtins.print") as output:
+                exec(yt.PUBLIC_METADATA_WORKER, {})
+            return json.loads(output.call_args.args[0]), request.call_count
+
+        recovered, requests = metadata(item, player)
+        self.assertEqual(requests, 1)
+        self.assertEqual(recovered["release_timestamp"], NOW)
+        cache = public_snapshot([recovered])
+        self.assertEqual(yt.decision(public_config(), cache, {}, NOW)[0], "START")
+        cache["fetchedAt"] = NOW + 601
+        self.assertEqual(yt.decision(public_config(), cache, {}, NOW + 601)[0], "START")
+        for field in ("videoId", "channelId"):
+            incorrect = copy.deepcopy(player)
+            incorrect["videoDetails"][field] = "different"
+            self.assertIsNone(metadata(item, incorrect)[0]["release_timestamp"])
+        self.assertIsNone(metadata(item, {"videoDetails": player["videoDetails"],
+                                           "playabilityStatus": {"status": "LIVE_STREAM_OFFLINE"}})[0]["release_timestamp"])
+        self.assertEqual(metadata({**item, "release_timestamp": int(NOW) + 60}, player)[1], 0)
+        self.assertEqual(metadata({**item, "media_type": "video"}, player)[1], 0)
+
     def test_public_requests_have_real_process_timeouts_and_strict_ids(self):
         api = yt.PublicYouTube()
         with patch.object(yt.subprocess, "run", return_value=SimpleNamespace(
@@ -147,6 +183,32 @@ class PublicTests(unittest.TestCase):
         self.assertEqual(data["activeBroadcasts"], [], "direct lifecycle metadata wins over a stale channel listing")
         data = yt.discover_public(PublicAPI([], listing=[]), public_config(), {}, {}, NOW)
         self.assertEqual(data["terminal"], {}, "absence from a bounded listing is not deletion")
+
+    def test_public_refresh_repairs_start_from_owner_after_transitional_snapshot(self):
+        identifier = "abcdefghijk"
+        scheduled, actual = int(NOW), int(NOW) + 18
+        previous = public_snapshot([public_item(start=scheduled)])
+        _, _, state = yt.decision(public_config(), previous, {}, NOW)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "mode").write_text("local")
+            (root / "secrets").mkdir()
+            (root / "secrets" / "youtube-stream-key").write_text("fixture-key")
+            yt.atomic_json(root / "schedule.json", public_config())
+            yt.atomic_json(root / "streamer-youtube-owner.json", state)
+            for old_start in (None, actual):
+                with self.subTest(old_start=old_start):
+                    previous["events"][0].update(start=old_start, end=None if old_start is None else actual + 28800)
+                    yt.atomic_json(root / "youtube-schedule.json", previous)
+                    live = public_item(identifier, "is_live", actual)
+                    with patch.object(yt, "PublicYouTube", return_value=PublicAPI([live])):
+                        yt.sync(root, root)
+                    cache = yt.read_json(root / "youtube-schedule.json")
+                    self.assertEqual(len(cache["events"]), 1)
+                    event = cache["events"][0]
+                    self.assertEqual((event["start"], event["liveStart"], event["end"]),
+                                     (scheduled, actual, scheduled + 28800))
+                    self.assertEqual(event["errors"], [])
 
     def test_successor_shortens_fallback_and_live_never_starts_unowned(self):
         live = public_item(status="is_live", start=NOW - 3600)
@@ -186,6 +248,140 @@ class RolloverTests(unittest.TestCase):
         return yt.decision(public_config(), cache, state or {}, now,
                            policy={"rolloverEnabled": True, "controlManual": True, "disconnectSeconds": 30},
                            profiles=["landscape"], **kwargs)
+
+    def test_scheduled_broadcast_starts_after_church_overrun_without_moving_cutoff(self):
+        cache = public_snapshot([public_item(start=NOW)])
+        policy = {"rolloverEnabled": True, "calendarUrl": "http://calendar/api/events"}
+        after_service = NOW + 10800
+        calendar = {"ok": True, "fetchedAt": after_service, "windows": [{"id": "service", "start": NOW - 3600}]}
+        cache["fetchedAt"] = after_service
+        def tick(state, when, standby=None, **kwargs):
+            return yt.decision(public_config(), cache, state, when, policy=policy,
+                               calendar=calendar, standby=standby, **kwargs)
+
+        command, _, state = tick({}, after_service, {"state": "fired", "failover_started": NOW - 3700})
+        self.assertEqual(command, "HOLD")
+        self.assertTrue(state["controlStatus"]["churchBlocked"])
+        released = {"state": "fired", "failover_started": after_service}
+        self.assertEqual(tick(copy.deepcopy(state), after_service, released, hold=True)[0], "HOLD")
+        command, profiles, state = tick(state, after_service + 1, released)
+        self.assertEqual((command, profiles), ("START", ["landscape"]))
+        self.assertEqual(state["owner"]["events"][0]["end"], NOW + 28800)
+
+    def test_transitional_public_timestamp_does_not_stop_or_restart_owned_feed(self):
+        cache = public_snapshot([public_item(start=NOW)])
+        command, _, state = self.managed(cache)
+        self.assertEqual(command, "START")
+        committed_end = state["owner"]["events"][0]["end"]
+        for item, reason in (
+            (public_item(start=None), "missing start just as the encoder starts"),
+            (public_item(status="is_live", start=NOW + 18), "actual live time differs from scheduled start"),
+        ):
+            with self.subTest(reason=reason):
+                transition = public_snapshot([item])
+                command, profiles, next_state = self.managed(transition, copy.deepcopy(state), NOW + 30, running=True)
+                self.assertEqual((command, profiles), ("KEEP", ["landscape"]))
+                self.assertNotIn("handoff", next_state)
+                self.assertEqual(next_state["owner"]["events"][0]["end"], committed_end)
+                self.assertEqual(self.managed(transition, copy.deepcopy(state), NOW + 30)[0], "HOLD")
+                at_cutoff = {**transition, "fetchedAt": committed_end}
+                self.assertEqual(self.managed(at_cutoff, copy.deepcopy(state), committed_end, running=True)[0], "STOP",
+                                 "ambiguous public timing must not extend the committed cutoff")
+                transition["terminal"]["abcdefghijk"] = "complete"
+                self.assertEqual(self.managed(transition, copy.deepcopy(state), NOW + 30, running=True)[0], "STOP")
+        conflicting = public_snapshot([public_item(start=None)])
+        conflicting["events"][0]["errors"].append("Configure this output's stream key")
+        self.assertEqual(self.managed(conflicting, state, NOW + 30, running=True)[0], "STOP")
+
+    def test_one_time_cutoff_extends_past_fallback_without_changing_upcoming(self):
+        identifier = "abcdefghijk"
+        scheduled, actual = NOW - 3570, NOW - 3600
+        live = public_item(identifier, "is_live", actual)
+        following = public_item("lmnopqrstuv", start=NOW + 33000)
+        previous = public_snapshot([public_item(identifier, start=scheduled), following])
+        cache = public_snapshot([live, following], previous)
+        _, _, state = self.managed(cache, running=True)
+        stop = state["stopTime"]
+        request = {"id": "extension", "scope": stop["scope"], "stopAt": int(NOW + 30000)}
+        self.assertTrue(stop["editable"])
+        self.assertEqual(stop["defaultAt"], scheduled + 28800)
+        self.assertEqual(stop["maximumAt"], NOW + 33000)
+        command, _, state = self.managed(cache, state, running=True, stop_request=request)
+        self.assertEqual(command, "KEEP")
+        self.assertEqual(state["stopTime"]["requestId"], "extension")
+        self.assertEqual(state["stopTime"]["effectiveAt"], request["stopAt"])
+        self.assertEqual(state["owner"]["events"][0]["end"], stop["defaultAt"])
+        next_event = copy.deepcopy(cache["events"][1])
+
+        later = NOW + 27000
+        cache["trackedIds"] = [identifier]
+        updated = yt.discover_public(PublicAPI([live, following]), public_config(), cache,
+                                     {"landscape": "fixture-key"}, later)
+        updated["fetchedAt"] = later
+        self.assertEqual(updated["events"][1], next_event)
+        command, _, state = self.managed(updated, state, later, running=True, stop_request=request)
+        self.assertEqual(command, "KEEP", "metadata refresh after the old cutoff must preserve the extended stream")
+        self.assertEqual(state["owner"]["events"][0]["start"], scheduled)
+        self.assertEqual(self.managed(updated, copy.deepcopy(state), NOW + 30000, running=True, stop_request=request)[0], "STOP")
+
+    def test_stop_override_can_be_cleared_and_cannot_move_to_another_owner(self):
+        first = public_item(status="is_live", start=NOW - 3600)
+        second = public_item("lmnopqrstuv", start=NOW + 120)
+        cache = public_snapshot([first, second])
+        _, _, state = self.managed(cache, running=True)
+        original_time = state["stopTime"]
+        request = {"id": "early", "scope": original_time["scope"], "stopAt": int(NOW + 60)}
+        _, _, state = self.managed(cache, state, running=True, stop_request=request)
+        self.assertEqual(state["stopTime"]["effectiveAt"], NOW + 60)
+        _, _, cleared = self.managed(cache, copy.deepcopy(state), NOW + 20, running=True,
+                                     stop_request={**request, "id": "clear", "stopAt": None})
+        self.assertEqual(cleared["stopTime"]["effectiveAt"], original_time["defaultAt"])
+        command, _, state = self.managed(cache, state, NOW + 60, running=True, stop_request=request)
+        self.assertEqual(command, "STOP")
+        _, _, state = self.managed(cache, state, NOW + 61, stop_request=request)
+        cache["terminal"]["abcdefghijk"] = "complete"
+        cache["activeBroadcasts"] = []
+        command, _, state = self.managed(cache, state, NOW + 120, stop_request=request)
+        self.assertEqual(command, "START")
+        self.assertEqual(state["owner"]["events"][0]["id"], "lmnopqrstuv")
+        self.assertNotIn("stopTime", state)
+        cache["events"][1].update(status="live", liveStart=NOW + 120)
+        _, _, state = self.managed(cache, state, NOW + 121, running=True, stop_request=request)
+        self.assertIsNone(state["stopTime"]["overrideAt"])
+
+    def test_override_respects_new_successor_and_absolute_cap_during_outage(self):
+        cache = public_snapshot([public_item(status="is_live", start=NOW - 3600)])
+        _, _, state = self.managed(cache, running=True)
+        request = {"scope": state["stopTime"]["scope"], "stopAt": int(NOW + 86000)}
+        _, _, extended = self.managed(None, copy.deepcopy(state), NOW + 1, running=True, stop_request=request)
+        self.assertEqual(extended["stopTime"]["effectiveAt"], NOW + 82800)
+        self.assertFalse(extended["stopTime"]["editable"])
+        next_cache = public_snapshot([public_item(status="is_live", start=NOW - 3600),
+                                      public_item("lmnopqrstuv", start=NOW + 120)])
+        _, _, limited = self.managed(next_cache, state, NOW + 1, running=True, stop_request=request)
+        self.assertEqual(limited["stopTime"]["effectiveAt"], NOW + 120)
+        self.assertEqual(self.managed(None, limited, NOW + 120, running=True, stop_request=request)[0], "STOP")
+
+    def test_church_resume_honors_the_broadcast_scoped_override(self):
+        cache = public_snapshot([public_item(status="is_live", start=NOW - 3600)])
+        policy = {"rolloverEnabled": True, "controlManual": True, "resumeChurchLive": True,
+                  "calendarUrl": "http://calendar/api/events"}
+        start = NOW + 10
+        calendar = {"ok": True, "fetchedAt": NOW, "windows": [{"id": "service", "start": start}]}
+        def tick(state, when, **kwargs):
+            return yt.decision(public_config(), cache, state, when, policy=policy,
+                               calendar=calendar, profiles=["landscape"], **kwargs)
+
+        _, _, state = tick({}, NOW, running=True)
+        override = {"scope": state["stopTime"]["scope"], "stopAt": int(NOW + 60)}
+        command, _, state = tick(state, start, running=True, stop_request=override)
+        self.assertEqual(command, "STOP", "the church block takes priority over the override")
+        _, _, state = tick(state, start + 1, stop_request=override)
+        cache["fetchedAt"] = NOW + 50
+        standby = {"state": "counting", "failover_started": NOW + 50}
+        self.assertEqual(tick(copy.deepcopy(state), NOW + 59, standby=standby, stop_request=override)[0], "START")
+        self.assertEqual(tick(state, NOW + 60, standby=standby, stop_request=override)[0], "HOLD",
+                         "the same broadcast must not resume after its earlier operator cutoff")
 
     def test_adopt_manual_stop_at_successor_wait_for_actual_completion(self):
         live = public_item(status="is_live", start=NOW - 3600)
@@ -273,8 +469,9 @@ class RolloverTests(unittest.TestCase):
             (root / "mode").write_text("local")
             yt.atomic_json(root / "schedule.json", public_config())
             yt.atomic_json(root / "youtube-local.json", {"calendarUrl": "http://calendar/api/events"})
-            yt.atomic_json(root / "youtube-sync-status.json", {"retryAt": time.time() + 100})
-            with patch.object(yt.urllib.request, "urlopen", return_value=Response()):
+            yt.atomic_json(root / "youtube-sync-status.json", {"retryAt": NOW + 100})
+            with patch.object(yt.time, "time", return_value=NOW), \
+                    patch.object(yt.urllib.request, "urlopen", return_value=Response()):
                 yt.sync(root)
             self.assertEqual(len(yt.read_json(root / "youtube-calendar.json")["windows"]), 1)
 
@@ -348,6 +545,47 @@ class RolloverTests(unittest.TestCase):
         self.assertEqual(resumed["owner"]["events"][0]["start"], NOW - 3600)
         self.assertEqual(tick(resumed, NOW + 90, new, running=True)[0], "KEEP")
 
+    def test_cancel_church_resume_preserves_the_hold_and_next_broadcast(self):
+        cache = public_snapshot([public_item(status="is_live", start=NOW - 3600),
+                                 public_item("lmnopqrstuv", start=NOW + 120)])
+        policy = {"rolloverEnabled": True, "controlManual": True, "resumeChurchLive": True,
+                  "calendarUrl": "http://calendar/api/events"}
+        calendar = {"ok": True, "fetchedAt": NOW, "windows": [{"id": "service", "start": NOW}]}
+        failover = {"state": "fired", "failover_started": NOW + 70}
+
+        def tick(state, when, standby=None, **kwargs):
+            return yt.decision(public_config(), cache, state, when, policy=policy,
+                               calendar=calendar, standby=standby, profiles=["landscape"], **kwargs)
+
+        command, _, state = tick({}, NOW, running=True, manual=True)
+        self.assertEqual(command, "STOP")
+        _, _, state = tick(state, NOW + 1)
+        paused = copy.deepcopy(state)
+        self.assertEqual(tick(copy.deepcopy(state), NOW + 2, resume_cancel=[NOW, ["abcdefghijk"]])[2]["owner"],
+                         state["owner"], "a request for a different pause must not take effect")
+        scope = [NOW + 1, ["abcdefghijk"]]
+        command, _, state = tick(state, NOW + 2, resume_cancel=scope)
+        self.assertEqual(command, "HOLD")
+        self.assertNotIn("owner", state)
+        self.assertIn("handoff", state)
+        cache["fetchedAt"] = NOW + 80
+        self.assertEqual(tick(copy.deepcopy(state), NOW + 80, failover)[0], "HOLD",
+                         "a canceled broadcast still on YouTube must not resume or be replaced")
+        cache["terminal"]["abcdefghijk"] = "complete"
+        cache["activeBroadcasts"] = []
+        command, _, ended = tick(paused, NOW + 100)
+        self.assertEqual(command, "HOLD")
+        self.assertNotIn("owner", ended, "a broadcast already ended on YouTube is no longer paused")
+        self.assertNotIn("handoff", ended)
+        command, _, cleaned = tick(state, NOW + 100)
+        self.assertEqual(command, "HOLD", "completion must not release the church hold")
+        self.assertNotIn("handoff", cleaned)
+        self.assertNotIn("owner", cleaned)
+        self.assertTrue(cleaned["controlStatus"]["churchBlocked"])
+        command, profiles, next_state = tick(cleaned, NOW + 122, failover, resume_cancel=scope)
+        self.assertEqual((command, profiles), ("START", ["landscape"]))
+        self.assertEqual(next_state["owner"]["events"][0]["id"], "lmnopqrstuv")
+
 
 class ScheduleTests(unittest.TestCase):
     def test_exact_normalized_title_and_offset_time(self):
@@ -416,11 +654,24 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual(yt.decision(config(), None, copy.deepcopy(state), NOW + 1000, running=True)[0], "KEEP")
         self.assertEqual(yt.decision(config(), None, state, NOW + 1000)[0], "HOLD")
 
-    def test_fresh_but_too_late_and_clock_rollback(self):
+    def test_fresh_discovery_allows_late_start_until_cutoff_but_not_after(self):
         cache = snapshot()
-        cache["fetchedAt"] = NOW + 601
-        self.assertEqual(yt.decision(config(), cache, {}, NOW + 601)[0], "HOLD")
+        cutoff = cache["events"][0]["end"]
+        cache["fetchedAt"] = cutoff - 1
+        self.assertEqual(yt.decision(config(), cache, {}, cutoff - 1)[0], "START")
+        self.assertEqual(yt.decision(config(), cache, {}, cutoff)[0], "IDLE")
         self.assertEqual(yt.decision(config(), cache, {}, NOW)[0], "IDLE")
+
+    def test_late_start_respects_terminal_broadcasts_and_operator_suppression(self):
+        cache = snapshot()
+        now = NOW + 10800
+        cache["fetchedAt"] = now
+        cache["terminal"]["show"] = "complete"
+        self.assertEqual(yt.decision(config(), cache, {}, now)[0], "HOLD")
+        cache["terminal"].clear()
+        command, _, state = yt.decision(config(), cache, {}, now, stopped=True)
+        self.assertEqual(command, "HOLD")
+        self.assertEqual(yt.decision(config(), cache, state, now + 30)[0], "HOLD")
 
     def test_manual_stop_suppresses_event_and_manual_takeover(self):
         self.assertEqual(yt.decision(config(), None, {}, NOW, stopped=True)[0], "HOLD",

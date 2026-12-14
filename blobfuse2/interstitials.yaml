@@ -18,6 +18,7 @@ azstorage:
 
 file_cache:
   path: /mnt/interstitials_cache
+  cleanup-on-start: true
   max-size-mb: 512
   timeout-sec: 120
 

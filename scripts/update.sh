@@ -87,8 +87,12 @@ done
 
 # --- Re-install systemd units if changed ---
 UNITS_CHANGED=false
+STREAMER_UNIT_SOURCE=systemd/streamer.service
+if [[ "$(cat /etc/yt/mode 2>/dev/null || true)" == local ]]; then
+  STREAMER_UNIT_SOURCE=systemd/streamer-local.service
+fi
 declare -A UNIT_MAP=(
-  ["systemd/streamer.service"]="/etc/systemd/system/streamer.service"
+  ["$STREAMER_UNIT_SOURCE"]="/etc/systemd/system/streamer.service"
   ["systemd/scheduler.service"]="/etc/systemd/system/scheduler.service"
   ["systemd/youtube-sync.service"]="/etc/systemd/system/youtube-sync.service"
   ["systemd/youtube-sync.timer"]="/etc/systemd/system/youtube-sync.timer"

@@ -127,6 +127,24 @@
       <span><strong>Next start:</strong> <span id="next-start">Unavailable</span></span>
       <span><strong>Next stop:</strong> <span id="next-stop">Unavailable</span></span>
     </div>
+    <details class="section-disclosure" id="live-stop-time" hidden>
+      <summary>Change current broadcast cutoff</summary>
+      <form id="live-stop-time-form">
+        <p class="hint" id="live-stop-time-help">This time applies only to the current broadcast. It can stop playback mid-video.</p>
+        <label for="live-stop-at">Stop at (local time)</label>
+        <input id="live-stop-at" type="datetime-local" required aria-describedby="live-stop-time-limit live-stop-time-error">
+        <p class="hint" id="live-stop-time-limit"></p>
+        <p class="hint err" id="live-stop-time-error" role="alert"></p>
+        <div class="live-stop-time-actions">
+          <button type="submit" id="save-live-stop-time">Set stop time</button>
+          <button type="button" class="secondary" id="reset-live-stop-time" hidden>Use automatic cutoff</button>
+        </div>
+        <p class="status" id="live-stop-time-status" role="status"></p>
+      </form>
+    </details>
+    <p id="youtube-last-checked" class="hint numbers" hidden></p>
+    <button type="button" id="check-youtube-schedule" class="secondary" aria-describedby="youtube-last-checked" hidden>Check YouTube schedule now</button>
+    <p id="youtube-schedule-check-status" class="status" role="status"></p>
     <details id="youtube-schedule-settings" class="section-disclosure">
       <summary>Schedule source and title rules</summary>
       <div class="schedule-editor">
@@ -300,37 +318,49 @@
     </div>
     <div id="settings-status" class="status" role="status"></div>
     </details>
-  </div>
-
-  <!-- ── Playlist ───────────────────────────────────────────────── -->
     <details class="management-disclosure section-disclosure" id="interstitial-settings">
       <summary>Interstitials</summary>
       <form id="interstitial-form">
-        <fieldset class="stream-fieldset" id="interstitial-fields" disabled>
-          <legend>Playback between recordings</legend>
-          <label class="checkbox-label" for="interstitial-enabled">
-            <input id="interstitial-enabled" type="checkbox" aria-describedby="interstitial-status">
-            Enable interstitials
-          </label>
-          <label for="interstitial-interval">Target interval (minutes)</label>
-          <input id="interstitial-interval" type="number" value="60" min="1" max="1440" step="1" required
-                 aria-describedby="interstitial-timing">
-          <p class="hint" id="interstitial-timing">Play at the closest gap between recordings. Timing starts fresh when the streamer starts.</p>
-          <label for="interstitial-available">Clips in the interstitials container</label>
-          <div class="interstitial-actions">
-            <select id="interstitial-available" aria-describedby="interstitial-library-status" disabled></select>
-            <button type="button" class="secondary" id="interstitial-add" disabled>Add clip</button>
-            <button type="button" class="secondary" id="interstitial-refresh">Refresh clips</button>
+        <fieldset id="interstitial-fields" disabled>
+          <legend class="visually-hidden">Playback between recordings</legend>
+          <div>
+            <label class="checkbox-label" for="interstitial-enabled">
+              <input id="interstitial-enabled" type="checkbox" aria-describedby="interstitial-enable-error">
+              Enable interstitials
+            </label>
+            <p class="hint err" id="interstitial-enable-error" role="alert"></p>
           </div>
-          <p class="hint" id="interstitial-library-status" role="status">Loading clips&hellip;</p>
-          <h3 id="interstitial-order">Playback order</h3>
-          <p class="hint" id="interstitial-empty">Add clips to build the rotation.</p>
-          <ol id="interstitial-clips" aria-labelledby="interstitial-order"></ol>
-          <p class="status" id="interstitial-status" role="status"></p>
-          <button type="submit">Save interstitials</button>
+          <div class="interstitial-field">
+            <label for="interstitial-interval">Target interval (minutes)</label>
+            <input id="interstitial-interval" type="number" value="60" min="1" max="1440" step="1" required
+                   aria-describedby="interstitial-timing">
+            <p class="hint" id="interstitial-timing">Play at the closest gap between recordings. Timing starts fresh when the streamer starts.</p>
+          </div>
+          <div class="interstitial-field">
+            <label for="interstitial-available">Available clips</label>
+            <div class="interstitial-library-actions">
+              <select id="interstitial-available" aria-describedby="interstitial-library-status" disabled></select>
+              <button type="button" class="secondary" id="interstitial-add" disabled>Add clip</button>
+              <button type="button" class="secondary" id="interstitial-refresh">Refresh clips</button>
+            </div>
+            <p class="hint" id="interstitial-library-status" role="status">Loading clips&hellip;</p>
+          </div>
+          <div class="interstitial-field">
+            <h3 id="interstitial-order">Playback order</h3>
+            <p class="hint" id="interstitial-empty">Add clips to build the rotation.</p>
+            <ol id="interstitial-clips" aria-labelledby="interstitial-order" hidden></ol>
+            <p class="visually-hidden" id="interstitial-order-status" role="status"></p>
+          </div>
+          <div>
+            <button type="submit">Save interstitials</button>
+            <p class="status" id="interstitial-status" role="status"></p>
+          </div>
         </fieldset>
       </form>
     </details>
+  </div>
+
+  <!-- ── Playlist ───────────────────────────────────────────────── -->
   <div class="card" id="playlist-card">
     <h2>Saved playlist</h2>
     <details class="management-disclosure">

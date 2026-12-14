@@ -276,6 +276,10 @@ findmnt /mnt/interstitials
 
 For an on-premises BlobFuse2 host, create `/etc/yt/blobfuse2/interstitials.yaml` from the repository's [interstitial mount template](blobfuse2/interstitials.yaml). Set the account name and use `mode: sas` with a separate container-scoped read/list `sas` value under `azstorage`. Keep the config root-owned and mode `0600`; do not reuse a recordings-only SAS. Run the same setup command above. A local host without Blob Storage can put the same files in a dedicated local `/mnt/interstitials` directory. This mount and its credentials are independent of recordings in either mode.
 
+When replacing a Blob-backed clip, upload both renditions under a new stem (for example, `welcome-v2`), verify them through `/mnt/interstitials`, then switch the rotation to the new stem. Overwriting an existing name can leave BlobFuse2 serving stale file metadata or cached bytes even after the upload is verified in Azure.
+
+The **Storage** card reports **Interstitial storage** separately from recordings, including mount status, the number of MP4 files listed, and whether a sample file could be read.
+
 ---
 
 ## YouTube-driven scheduling (on-prem only)
@@ -323,14 +327,14 @@ ssh -L 8765:127.0.0.1:8765 your-user@your-streamer-host
 Run authorization on the host and open the printed Google authorization URL in the workstation browser. The callback listens only on host loopback port 8765. Choose the intended channel/Brand Account. Credentials are saved with mode 0600 under `/etc/yt/secrets/youtube-oauth.json`; never commit or share either credential JSON. The application requests only `youtube.readonly`.
 
 4. Enter the authorized channel ID and title/output rules in the schedule UI. Set the configured landscape/portrait keys using the existing stream-key UI. Stop the streamer before switching schedule sources, then switch to YouTube and verify the preview.
-5. Local installation/updating installs `youtube-sync.service` and enables `youtube-sync.timer`. The timer runs approximately once per minute; the Python environment is required and the official API provider runs only while the YouTube source is enabled. Missing authorization is reported in discovery status. The existing scheduler checks local windows every 30 seconds.
+5. Local installation/updating installs `youtube-sync.service` and enables `youtube-sync.timer`. The first run is scheduled 30 seconds after boot; subsequent runs are scheduled 60 seconds after the previous run finishes, subject to systemd timer coalescing and discovery error backoff. The Python environment is required and the official API provider runs only while the YouTube source is enabled. Missing authorization is reported in discovery status. The existing scheduler checks local windows every 30 seconds.
 
 ```bash
 sudo systemctl status youtube-sync.timer
 sudo journalctl -u youtube-sync.service -n 50
 ```
 
-The preview shows channel lifecycle separately from encoder health, matching windows, validation errors, and discovery freshness. Refresh Preview reads the latest cache; it does not force more Google requests. Official API requests are bounded, paginated, backed off on errors, and locally capped at 8,000/day using YouTube's Pacific-time reset boundary. This cap is not knowledge of other applications' use of the project's quota.
+The preview shows channel lifecycle separately from encoder health, matching windows, validation errors, and discovery freshness. While the streamer is stopped and waiting for a broadcast, **Check YouTube schedule now** runs discovery without waiting for the timer. It respects error backoff, request budgets, and the normal rules for starting playback. **Refresh Preview** only reads the cache. Official API requests are bounded, paginated, backed off on errors, and locally capped at 8,000/day using YouTube's Pacific-time reset boundary. This cap is not knowledge of other applications' use of the project's quota.
 
 ### Public discovery without Google authorization
 
@@ -338,7 +342,7 @@ Select **Public YouTube (yt-dlp)** to discover public upcoming and active livest
 
 Enter the channel's `UC...` ID and exact title/output rules. You can save and inspect public discovery while **Weekly** remains selected, without changing playback or enabling YouTube automation. Saving requests an asynchronous scan; the timer subsequently runs 60 seconds after each completed scan. Refresh Preview only reads the cache. The status includes the last scan's actual runtime; channel size, network, throttling, and yt-dlp updates affect timing.
 
-Only metadata is requested, never video downloads or browser cookies. Each scan lists at most 100 channel entries and inspects at most 32 matching/tracked IDs, with a 55-second metadata budget and individual process timeouts. Failed scans retain the last good snapshot. Public premieres, wrong channels, missing start times, and approximate title matches cannot authorize a start. Missing entries in a bounded listing do not prove cancellation.
+Only metadata is requested, never video downloads or browser cookies. Each scan lists at most 100 channel entries and inspects at most 32 matching/tracked IDs, with a 55-second metadata budget and individual process timeouts. If yt-dlp omits an upcoming livestream's start time, discovery checks the public player's scheduled start for the same video and channel. Failed scans retain the last good snapshot. Public premieres, wrong channels, missing start times, and approximate title matches cannot authorize a start. Missing entries in a bounded listing do not prove cancellation.
 
 **Reduced guarantees:** public discovery cannot see private broadcasts, check stream-key bindings or shared-key conflicts, or verify Studio Auto-start/Auto-stop. It uses each rule's duration because public metadata does not reliably expose scheduled ends. Verify these Studio settings yourself and check the confirmation box before enabling automatic starts. An already-live, unowned broadcast is not started or taken over by ordinary discovery.
 
@@ -362,17 +366,21 @@ Omit the calendar fields on hosts without this kiosk integration. This policy is
 
 With `controlManual`, a single unambiguous matching public live event for each currently selected output can be tracked even if started manually. This explicitly permits automatic stops of those sessions. Without that opt-in, manual sessions remain protected. The existing per-rule fallback remains in force (for example 12 hours), with an additional **24-hour maximum from the observed actual YouTube live start**. A successor's scheduled start shortens the preceding slot. Public upcoming-to-live timestamp changes do not move the committed window.
 
+For a currently tracked live broadcast, **Schedule > Change current broadcast cutoff** sets an earlier or later stop time without changing any saved rule or upcoming broadcast. The stop takes effect on the scheduler's next check at or after the cutoff, even mid-video. The scheduler accepts edits only while live status is fresh, and never extends past the next broadcast or the 24-hour limit. **Use automatic cutoff** removes the override while the automatic cutoff is still in the future. The override follows only that broadcast, including a supported church-pause resume.
+
 At a deadline or replacement start, the scheduler explicitly stops `streamer.service`, then waits **at least 30 seconds from successful service stop** and until direct metadata confirms every previous event has completed. Thirty seconds does not guarantee YouTube Auto-stop completion; discovery and the 30-second scheduler poll can extend the disconnect. Missing/stale metadata never counts as completion. If no eligible replacement exists, the service stays stopped. The appliance does not create broadcasts or transition their lifecycle.
 
 Church-service blocking starts at the **calendar's scheduled start**, not an arbitrary early buffer. It remains latched until `/run/videokiosk2/standby.json` records a **new VLC-to-browser failover at or after that start**. The planned calendar end and an old browser/standby state cannot release the block. New starts are blocked when calendar refresh fails or becomes stale; already-known service starts still stop playback. Calendar refresh continues during YouTube discovery backoff. After actual failover, only a fresh eligible broadcast or the still-live church-resume exception below can start; an ended event cannot be reused.
 
 With `resumeChurchLive: true`, a church pause may instead resume the **same tracked broadcast** after actual failover if metadata fetched after disconnection still confirms it live, its original deadline and 24-hour limit have not passed, and no operator stop or queue hold exists. This exception applies only to a recorded church pause, never timeout or ordinary rollover. If YouTube ended the event, it cannot be reused and only a new eligible scheduled event can start. The original live-start time and deadline are not reset by resumption.
 
+Use **Cancel resume** in Playback to prevent a paused broadcast from resuming. This does not end it on YouTube, lift the church hold, or cancel a later scheduled broadcast. If YouTube has already ended it, Playback shows **Waiting for church to finish** instead.
+
 Operator Stop and explicit-empty queue hold still win. There is no automatic broadcast creation, private Studio verification, or GPU/encoding change.
 
 ### Scheduling safeguards
 
-- No new starts from discovery older than ten minutes, or more than ten minutes after the scheduled start. An already-owned session retains its end deadline during discovery failures. The deadline is a **hard stop**, even mid-sermon.
+- A ready broadcast can start any time from its scheduled start until its existing cutoff, including after a church-service overrun once actual kiosk failover is confirmed. No new starts use discovery older than ten minutes. An already-owned session retains its end deadline during discovery failures or when public metadata briefly drops the scheduled start or substitutes the actual live start. Ambiguous timing from that transition cannot restart a stopped feed. The deadline is a **hard stop**, even mid-sermon.
 - Manual start remains a manual session; automatic deadlines do not stop it. Manual stop and explicit-empty queue hold win. A stopped/completed event is suppressed rather than repeatedly relaunched.
 - A confirmed completed/revoked/deleted event ends only its owned local session. An API failure never means cancellation. Source/rule changes invalidate the discovery cache.
 - Wrong channels/keys, missing readiness/Auto-start/Auto-stop, and ambiguous bindings are rejected. **Other upcoming/active events sharing the same ingestion key can also auto-start**, so they block eligibility even if their titles/times differ. Arrange dedicated bindings or keep only the intended auto-start event on that key.
@@ -808,6 +816,13 @@ If the mount is failed, check logs and verify the VM managed identity has **Stor
 ```bash
 journalctl -u mnt-blobfuse2.mount -n 50
 ```
+
+On an on-premises host using `yt-recordings.service`, check `findmnt /mnt/yt-blob`
+and `sudo journalctl -u yt-recordings.service -n 50`. If BlobFuse2 reports
+`temp directory not empty` after a reboot, enable `cleanup-on-start: true` under
+`file_cache` in `/etc/yt/blobfuse2/onprem.yaml`, then start the mount service.
+Use this only with a dedicated read-only cache: startup cleanup discards local
+cached files. The interstitial mount template enables it for its separate cache.
 
 ### Stream starts but YouTube shows no signal
 

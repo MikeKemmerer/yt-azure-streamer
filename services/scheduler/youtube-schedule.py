@@ -24,8 +24,9 @@ SCOPE = "https://www.googleapis.com/auth/youtube.readonly"
 PROFILES = {"landscape", "portrait"}
 TERMINAL = {"complete", "revoked", "deleted"}
 FRESH_SECONDS = 600
-LATE_SECONDS = 600
+STOP_SUPPRESSION_SECONDS = 600
 DAILY_CALL_LIMIT = 8000
+PUBLIC_START_UNAVAILABLE = "Scheduled start is unavailable"
 
 
 class QuotaLimitError(RuntimeError):
@@ -167,9 +168,41 @@ def validate_windows(events, now):
     return sorted(events, key=lambda e: (e["start"] or 0, e["id"]))
 
 
-PUBLIC_METADATA_WORKER = """
-import json, sys
+PUBLIC_METADATA_WORKER = r"""
+import json, re, sys, urllib.request
 import yt_dlp
+
+def offline_start(url, item):
+    # YouTube may omit the release time from yt-dlp but retain it on the offline slate.
+    request = urllib.request.Request(url, headers={
+        'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+        'Accept-Language': 'en-US,en;q=0.8',
+    })
+    try:
+        limit = 2 * 1024 * 1024
+        with urllib.request.urlopen(request, timeout=5) as response:
+            page = response.read(limit + 1)
+        if len(page) > limit:
+            return None
+        html = page.decode('utf-8')
+        marker = re.search(r'(?:\bvar\s+ytInitialPlayerResponse|window\["ytInitialPlayerResponse"\])\s*=\s*(?=\{)', html)
+        if not marker:
+            return None
+        player, _ = json.JSONDecoder().raw_decode(html, marker.end())
+        video = player['videoDetails']
+        if not item.get('channel_id') or (video['videoId'], video['channelId']) != (item['id'], item['channel_id']):
+            return None
+        status = player['playabilityStatus']
+        if status['status'] != 'LIVE_STREAM_OFFLINE':
+            return None
+        slate = status['liveStreamability']['liveStreamabilityRenderer']['offlineSlate']['liveStreamOfflineSlateRenderer']
+        start = str(slate['scheduledStartTime'])
+        if re.fullmatch(r'[1-9][0-9]{0,10}', start):
+            return int(start)
+    except (OSError, KeyError, TypeError, ValueError):
+        pass
+    return None
+
 listing = sys.argv[2] == 'listing'
 options = {'skip_download': True, 'ignore_no_formats_error': True, 'quiet': True,
            'no_warnings': True, 'socket_timeout': 8, 'retries': 0, 'extractor_retries': 0,
@@ -184,6 +217,8 @@ def metadata(item):
 result = metadata(data)
 if listing:
     result['entries'] = [metadata(item) for item in (data.get('entries') or [])]
+elif (result['live_status'], result['media_type'], result['release_timestamp']) == ('is_upcoming', 'livestream', None):
+    result['release_timestamp'] = offline_start(sys.argv[1], result)
 print(json.dumps(result))
 """
 
@@ -217,7 +252,7 @@ class PublicYouTube:
         return data
 
 
-def discover_public(api, schedule, previous, keys, now):
+def discover_public(api, schedule, previous, keys, now, owned_events=()):
     channel, rules = settings(schedule)
     listing = api.extract(channel, listing=True)
     if listing.get("channel_id") != channel or not isinstance(listing.get("entries"), list):
@@ -229,13 +264,16 @@ def discover_public(api, schedule, previous, keys, now):
     active = {item["id"] for item in entries if item.get("live_status") == "is_live"}
     observed = {item["id"]: item for item in entries}
     previous = previous if previous and previous.get("fingerprint") == fingerprint(schedule) else {}
+    owned_ids = set(previous.get("trackedIds", [])) | {event["id"] for event in owned_events}
     tracked = {event["id"]: event for event in previous.get("events", [])
-               if event.get("end") and event["end"] > now}
+               if event["id"] in owned_ids or (event.get("end") and event["end"] > now)}
+    # Ownership retains the scheduled start even when a refresh cached a transitional row.
+    tracked.update((event["id"], event) for event in owned_events)
     ids = {item["id"] for item in entries
            if item.get("live_status") in {"is_live", "is_upcoming"}
            and isinstance(item.get("title"), str) and title_key(item["title"]) in matches}
     ids.update(tracked)
-    ids.update(previous.get("trackedIds", []))
+    ids.update(owned_ids)
     if len(ids) > 32:
         raise ValueError("Too many matching public broadcasts")
     events, terminal = [], {}
@@ -264,11 +302,11 @@ def discover_public(api, schedule, previous, keys, now):
                  "start": None, "end": None, "errors": []}
         start = item.get("release_timestamp")
         # Public live timestamps may change to actual start; retain the committed window.
-        if lifecycle == "is_live" and identifier in tracked:
+        if lifecycle == "is_live" and tracked.get(identifier, {}).get("start") is not None:
             start = tracked[identifier]["start"]
         if (isinstance(start, bool) or not isinstance(start, (int, float))
                 or not math.isfinite(start) or start <= 0):
-            event["errors"].append("Scheduled start is unavailable")
+            event["errors"].append(PUBLIC_START_UNAVAILABLE)
         else:
             event.update(start=start, end=start + rule.get("durationSeconds", 28800))
         if lifecycle == "is_live":
@@ -373,13 +411,41 @@ def discover(api, schedule, previous, keys, now):
             "terminal": terminal}
 
 
+def live_stop_time(owner, previous, events, request, fresh, running):
+    owned = owner["events"]
+    if "startedAt" not in owner or not owned or not all(event.get("liveStart") for event in owned):
+        return None
+    ids = sorted(event["id"] for event in owned)
+    scope = json.dumps([owner["startedAt"], ids], separators=(",", ":"))
+    maximum = min(event["liveStart"] + 86400 for event in owned)
+    if fresh:
+        first_start = min(event["start"] for event in owned)
+        successors = [candidate["start"] for candidate in events if candidate["status"] in {"ready", "live"}
+                      and candidate.get("start") and candidate["start"] > first_start and candidate["id"] not in ids]
+        if successors:
+            maximum = min(maximum, min(successors))
+    elif previous and previous.get("scope") == scope and isinstance(previous.get("maximumAt"), (int, float)):
+        maximum = min(maximum, previous["maximumAt"])
+    default = min(event["end"] for event in owned)
+    request = request if isinstance(request, dict) and request.get("scope") == scope else {}
+    override = request.get("stopAt")
+    if type(override) is not int or override <= max(event["liveStart"] for event in owned):
+        override = None
+    return {"scope": scope, "defaultAt": default, "maximumAt": maximum,
+            "overrideAt": override, "effectiveAt": min(override, maximum) if override is not None else default,
+            "requestId": request.get("id"), "editable": running and fresh and not owner.get("stopping")
+            and all(any(item["id"] == identifier and item["status"] == "live" for item in events)
+                    for identifier in ids)}
+
+
 def decision(schedule, cache, state, now, running=False, manual=False, stopped=False, hold=False,
-             policy=None, calendar=None, standby=None, profiles=None):
+             policy=None, calendar=None, standby=None, profiles=None, stop_request=None, resume_cancel=None):
     """Return scheduler command, profiles, and updated transient ownership."""
     if policy and policy.get("rolloverEnabled") is True and schedule.get("youtube", {}).get("provider") == "yt-dlp":
         return rollover_decision(schedule, cache, state or {}, now, running, manual, stopped, hold,
-                                 policy, calendar, standby, profiles or [])
+                                 policy, calendar, standby, profiles or [], stop_request, resume_cancel)
     state = state or {}
+    previous_stop = state.pop("stopTime", None)
     state.setdefault("suppressed", {})
     state["suppressed"] = {key: end for key, end in state["suppressed"].items() if end > now}
     owner = state.get("owner")
@@ -403,6 +469,7 @@ def decision(schedule, cache, state, now, running=False, manual=False, stopped=F
         state.pop("owner", None)
         return ("HOLD" if window or hold or (stopped and not fresh) else "IDLE"), [], state
     if owner:
+        retry_ready = fresh
         if fresh:
             indexed = {e["id"]: e for e in events}
             for owned in owner["events"]:
@@ -410,32 +477,45 @@ def decision(schedule, cache, state, now, running=False, manual=False, stopped=F
                 if owned["id"] in cache.get("terminal", {}) or (observed and observed["status"] in TERMINAL):
                     owner["stopping"] = True
                 elif observed:
-                    if observed["errors"] or observed["profile"] != owned["profile"] or observed["start"] != owned["start"]:
+                    errors = observed["errors"]
+                    public_timing_uncertain = (cache.get("provider") == "yt-dlp"
+                                               and observed["profile"] == owned["profile"]
+                                               and (errors == [PUBLIC_START_UNAVAILABLE]
+                                                    or (not errors and observed["status"] == "live"
+                                                        and observed["start"] != owned["start"])))
+                    if public_timing_uncertain:
+                        # Keep the committed cutoff, but ambiguous metadata must not restart a stopped feed.
+                        retry_ready = False
+                    elif errors or observed["profile"] != owned["profile"] or observed["start"] != owned["start"]:
                         owner["stopping"] = True
                     else:
                         owned["end"] = observed["end"]
             if len({e["end"] for e in owner["events"]}) != 1:
                 owner["stopping"] = True
-        if now >= min(e["end"] for e in owner["events"]) or owner.get("stopping"):
+        stop_time = live_stop_time(owner, previous_stop, events, stop_request, fresh, running) if stop_request is not None else None
+        deadline = stop_time["effectiveAt"] if stop_time else min(e["end"] for e in owner["events"])
+        if now >= deadline or owner.get("stopping"):
             for event in owner["events"]:
-                state["suppressed"][event["id"]] = max(event["end"], now + LATE_SECONDS)
+                state["suppressed"][event["id"]] = max(event["end"], deadline, now + STOP_SUPPRESSION_SECONDS)
             owner["stopping"] = True
             if running:
                 return "STOP", [], state
             state.pop("owner", None)
             return "IDLE", [], state
+        if stop_time:
+            state["stopTime"] = stop_time
         # A dead player may retry only against fresh, still-eligible discovery.
         profiles = sorted({e["profile"] for e in owner["events"]})
         if running:
             return "KEEP", profiles, state
-        if fresh:
+        if retry_ready:
             return "START", profiles, state
         return "HOLD", [], state
     if running:
         # No ownership means no authority to stop/take over this process.
         return "MANUAL", [], state
     eligible = [e for e in window if not e["errors"] and e["status"] == "ready"
-                and e["id"] not in state["suppressed"] and now - e["start"] <= LATE_SECONDS]
+                and e["id"] not in state["suppressed"] and e["id"] not in cache.get("terminal", {})]
     if cache and cache.get("provider") == "yt-dlp" and cache.get("activeBroadcasts"):
         eligible = []
     if eligible:
@@ -471,7 +551,7 @@ def calendar_block(calendar, standby, state, now):
 
 
 def rollover_decision(schedule, cache, state, now, running, manual, stopped, hold,
-                      policy, calendar, standby, profiles):
+                      policy, calendar, standby, profiles, stop_request=None, resume_cancel=None):
     fresh = bool(cache and cache.get("fingerprint") == fingerprint(schedule)
                  and 0 <= now - cache.get("fetchedAt", 0) <= FRESH_SECONDS)
     events = cache.get("events", []) if fresh else []
@@ -479,6 +559,8 @@ def rollover_decision(schedule, cache, state, now, running, manual, stopped, hol
     state["controlStatus"] = {"churchBlocked": blocked, "calendarReady": calendar_ready}
     controls_manual = policy.get("controlManual") is True
     owner = state.get("owner")
+    if state.get("stopTime"):
+        state["stopTime"]["editable"] = False
     if running and not owner and controls_manual and fresh:
         live = [event for event in events if event["status"] == "live"
                 and event["profile"] in profiles and event.get("liveStart")
@@ -514,6 +596,12 @@ def rollover_decision(schedule, cache, state, now, running, manual, stopped, hol
             return "STOP", [], state
         if handoff.get("disconnectedAt") is None:
             handoff["disconnectedAt"] = now
+        if (handoff.get("reason") == "church" and owner
+                and resume_cancel == [handoff["disconnectedAt"], sorted(handoff["ids"])]):
+            # Drop resumption, but keep the handoff guard until YouTube confirms completion.
+            state.pop("owner", None)
+            state.pop("stopTime", None)
+            owner = None
         wait = policy.get("disconnectSeconds", 30)
         wait = max(30, wait) if isinstance(wait, int) and not isinstance(wait, bool) else 30
         if (policy.get("resumeChurchLive") is True and handoff.get("reason") == "church" and owner
@@ -523,6 +611,7 @@ def rollover_decision(schedule, cache, state, now, running, manual, stopped, hol
                 and set(handoff["ids"]) == {item["id"] for item in cache.get("activeBroadcasts", [])}
                 and set(handoff["ids"]) == {event["id"] for event in owner["events"]}):
             indexed = {event["id"]: event for event in events}
+            stop_time = live_stop_time(owner, state.get("stopTime"), events, stop_request, fresh, running)
             resumable = True
             for owned in owner["events"]:
                 observed = indexed.get(owned["id"], {})
@@ -534,7 +623,9 @@ def rollover_decision(schedule, cache, state, now, running, manual, stopped, hol
                         or owned["id"] in state.get("suppressed", {})
                         or set(observed.get("errors", [])) - allowed_errors
                         or not observed.get("end")
-                        or not owned["start"] <= now < min(owned["end"], observed["end"], live_start + 86400)):
+                        or not owned["start"] <= now < (
+                            stop_time["effectiveAt"] if stop_time and stop_time["overrideAt"] is not None
+                            else min(owned["end"], observed["end"], live_start + 86400))):
                     resumable = False
             if resumable:
                 for owned in owner["events"]:
@@ -542,12 +633,14 @@ def rollover_decision(schedule, cache, state, now, running, manual, stopped, hol
                 owner.pop("stopping", None)
                 state.pop("handoff", None)
                 return "START", sorted({event["profile"] for event in owner["events"]}), state
-        if (blocked or not calendar_ready or not fresh or now - handoff["disconnectedAt"] < wait
+        if (not fresh or now - handoff["disconnectedAt"] < wait
                 or not set(handoff["ids"]).issubset(handoff.get("completed", []))):
             return "HOLD", [], state
         state.setdefault("suppressed", {}).update({identifier: now + 86400 for identifier in handoff["ids"]})
         state.pop("owner", None)
+        state.pop("stopTime", None)
         state.pop("handoff", None)
+        owner = None
     if blocked or (not running and not calendar_ready):
         return "HOLD", [], state
     # Do not let a refreshed public timestamp extend the absolute live-age limit.
@@ -561,7 +654,7 @@ def rollover_decision(schedule, cache, state, now, running, manual, stopped, hol
                 observed["errors"] = [error for error in observed["errors"]
                                       if error != "Confirm stream keys and Auto-start/Auto-stop in Studio"]
     owned_ids = [event["id"] for event in state.get("owner", {}).get("events", [])]
-    command, outputs, state = decision(schedule, cache, state, now, running=running)
+    command, outputs, state = decision(schedule, cache, state, now, running=running, stop_request=stop_request or {})
     if command == "STOP" and owned_ids:
         state.setdefault("handoff", {"ids": owned_ids, "disconnectedAt": None, "completed": []})
     return command, outputs, state
@@ -635,17 +728,15 @@ def sync(root, run=RUN):
         return
     try:
         api = PublicYouTube() if public else YouTube(root / "secrets" / "youtube-oauth.json", root / "youtube-quota.json")
-        discovery = discover_public if public else discover
         previous = read_json(root / "youtube-schedule.json", {})
+        keys = output_keys(root, schedule)
         if public:
             previous = previous if previous.get("fingerprint") == fingerprint(schedule) else {"fingerprint": fingerprint(schedule)}
             state = read_json(run / "streamer-youtube-owner.json", {})
-            previous["trackedIds"] = sorted({event["id"] for event in state.get("owner", {}).get("events", [])}
-                                           | set(state.get("handoff", {}).get("ids", [])))
-            for owned in state.get("owner", {}).get("events", []):
-                if not any(event["id"] == owned["id"] for event in previous.get("events", [])):
-                    previous.setdefault("events", []).append(owned)
-        cache = discovery(api, schedule, previous, output_keys(root, schedule), now)
+            previous["trackedIds"] = state.get("handoff", {}).get("ids", [])
+            cache = discover_public(api, schedule, previous, keys, now, state.get("owner", {}).get("events", []))
+        else:
+            cache = discover(api, schedule, previous, keys, now)
         atomic_json(root / "youtube-schedule.json", cache)
         atomic_json(status_path, {"ok": True, "checkedAt": now, "failures": 0,
                                  "provider": "yt-dlp" if public else "api",
@@ -720,7 +811,10 @@ def main():
             hold=(args.run / "streamer-queue-hold").exists(),
             policy=policy, calendar=read_json(args.root / "youtube-calendar.json"),
             standby=read_json(Path(policy.get("standbyState", "/run/videokiosk2/standby.json"))),
-            profiles=[profile for profile in PROFILES if (args.run / ("streamer-active-" + profile)).exists()])
+            profiles=[profile for profile in PROFILES if (args.run / ("streamer-active-" + profile)).exists()],
+            stop_request=read_json(args.run / "streamer-youtube-stop-time.json")
+            if policy.get("rolloverEnabled") is True and schedule.get("youtube", {}).get("provider") == "yt-dlp" else None,
+            resume_cancel=read_json(args.run / "streamer-youtube-cancel-resume.json"))
         state["decision"] = {"command": command, "profiles": profiles, "observedAt": time.time()}
         atomic_json(state_path, state)
         print(" ".join([command] + profiles))

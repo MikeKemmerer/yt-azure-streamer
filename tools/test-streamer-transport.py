@@ -15,10 +15,11 @@ ROOT = Path(__file__).resolve().parents[1]
 STREAMER = ROOT / "services/streamer"
 
 
-def make_clip(path, color, size, seconds=3, rate=30, audio=True):
+def make_clip(path, color, size, seconds=3, rate=30, audio=True, audio_seconds=None, tail_at=None):
     subprocess.run(
         ["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", f"color={color}:s={size}:r={rate}:d={seconds}",
-         *(["-f", "lavfi", "-i", f"sine=r=44100:d={seconds}", "-c:a", "aac"] if audio else []),
+         *(["-f", "lavfi", "-i", f"sine=r=44100:d={audio_seconds or seconds}", "-c:a", "aac"] if audio else []),
+         *(["-vf", f"drawbox=color=white:t=fill:enable='gte(t,{tail_at})'"] if tail_at is not None else []),
          "-c:v", "libx264", "-threads", "1", str(path)],
         check=True, timeout=12,
     )
@@ -119,7 +120,7 @@ class ContinuousTests(unittest.TestCase):
             for name in ("streamer-control.py", "streamer-transport.py"):
                 (root / "bin" / name).write_bytes((STREAMER / name).read_bytes())
             # Prefetch and the four-second lock must fire on different loop iterations.
-            make_clip(root / "media/A.mp4", "green", "160x90", seconds=12)
+            make_clip(root / "media/A.mp4", "green", "160x90", seconds=12.6, audio_seconds=11.2, tail_at=10.6)
             make_clip(root / "media/B.mp4", "green", "160x90", seconds=6, rate=1, audio=False)
             make_clip(root / "interstitials/Welcome-landscape.mp4", "red", "160x90")
             make_clip(root / "interstitials/Welcome-portrait.mp4", "blue", "90x160")
@@ -277,7 +278,8 @@ class ContinuousTests(unittest.TestCase):
                      "crop=2:2:iw/2:ih*5/8,scale=1:1,format=rgb24,setpts=N/30/TB",
                      "-fps_mode", "passthrough", "-f", "rawvideo", "-"], timeout=12,
                 )
-                colors = ["dark" if max(rgb) < 32 else ("red", "green", "blue")[rgb.index(max(rgb))]
+                colors = ["dark" if max(rgb) < 32 else "white" if min(rgb) > 170
+                          else ("red", "green", "blue")[rgb.index(max(rgb))]
                           for i in range(0, len(pixels), 3) if (rgb := pixels[i:i+3])]
                 runs = []
                 for frame in colors:
@@ -287,9 +289,9 @@ class ContinuousTests(unittest.TestCase):
                 if runs[-1][0] == "dark":
                     self.assertLessEqual(runs.pop()[1], 30)
                 if delay:
-                    self.assertEqual([run[0] for run in runs], ["green", "dark", color, "green"], f"{name}: {runs}")
-                    self.assertGreaterEqual(runs.pop(1)[1], 60, "Missing filler during the delayed handoff")
-                self.assertEqual(runs, [["green", 360], [color, 90], ["green", 180]],
+                    self.assertEqual([run[0] for run in runs], ["green", "white", "dark", color, "green"], f"{name}: {runs}")
+                    self.assertGreaterEqual(runs.pop(2)[1], 60, "Missing filler during the delayed handoff")
+                self.assertEqual(runs, [["green", 318], ["white", 60], [color, 90], ["green", 180]],
                                  f"{name}: a prepared cut showed a card or lost frames")
 
 

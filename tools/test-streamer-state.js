@@ -53,7 +53,9 @@ const runtimePlaylist = ['alpha.mp4', 'beta.mp4', 'gamma.mp4'];
     components: { playback: { actual: 'inactive', intentional_pause: true },
       scheduling: { source: 'youtube', church_blocked: true } }
   };
-  assert.strictEqual(playback({ active: false, state: 'inactive' }, church, false).label, 'Paused for church');
+  const inactive = { active: false, state: 'inactive' };
+  assert.strictEqual(playback(inactive, church, false).label, 'Waiting for church to finish');
+  assert.strictEqual(playback({ ...inactive, churchPauseScope: [1, ['broadcast']] }, church, false).label, 'Paused for church');
   assert.strictEqual(schedule({ scheduleSource: 'youtube' }, church).title, 'Wait for kiosk failover');
   const start = '2026-11-29T17:00:00Z';
   const scheduled = { ...church, next_action: { action: 'scheduled_start', at: start } };
@@ -115,6 +117,24 @@ function testDiagnosticsContract() {
   assert.deepStrictEqual(healthy.components.playback.outputs, ['portrait']);
   assert.strictEqual(healthy.next_action.action, 'church_pause');
   assert.strictEqual(healthy.components.encoder.observed_at, new Date(now * 1000).toISOString());
+  const delayed = clone();
+  delayed.player = { active: false, state: 'inactive' };
+  delete delayed.state.owner;
+  delayed.state.decision.command = 'HOLD';
+  const dueStart = new Date((now - 10800) * 1000).toISOString();
+  delayed.youtube.events = [{ id: 'due', lifecycle: 'ready', eligible: true, start: dueStart }];
+  assert.deepStrictEqual(buildDiagnostics(delayed, now).next_action, { action: 'scheduled_start', at: dueStart });
+  const stopFixture = clone();
+  stopFixture.state.stopTime = { scope: 'broadcast', defaultAt: now + 1000, maximumAt: now + 2000,
+    effectiveAt: now + 200, overrideAt: now + 200, editable: true, requestId: 'applied' };
+  stopFixture.stopRequest = { scope: 'broadcast', id: 'pending', stopAt: now + 400 };
+  let override = buildDiagnostics(stopFixture, now);
+  assert.strictEqual(override.components.scheduling.deadline_at, new Date((now + 200) * 1000).toISOString());
+  assert.strictEqual(override.components.scheduling.stop_time.pending, true);
+  assert.strictEqual(override.next_action.action, 'stop_at_deadline', 'earlier operator cutoff should precede church pause');
+  stopFixture.state.stopTime.requestId = 'pending';
+  override = buildDiagnostics(stopFixture, now);
+  assert.strictEqual(override.components.scheduling.stop_time.pending, false);
   for (const value of Object.values(healthy.components)) {
     assert('observed_at' in value && 'stale' in value && 'age_seconds' in value);
   }
@@ -190,6 +210,20 @@ function testDiagnosticsContract() {
   assert(element('system-stats').innerHTML.includes('2048 / 4096 MB'));
   assert(element('storage-stats').innerHTML.includes('data-component="storage"'));
   assert(element('storage-stats').innerHTML.includes('data-component="auth"'));
+  assert(!element('storage-stats').innerHTML.includes('data-component="interstitials"'),
+    'hosts without interstitial storage must not show a failure');
+  changed = clone();
+  changed.interstitialMountConfigured = true;
+  assert.strictEqual(buildDiagnostics(changed, now).components.interstitials.stale, true);
+  changed.probes.interstitials = { severity: 'warn', reason: 'Interstitial mount is absent',
+    mount_point: '/mnt/interstitials', mount: { mounted: false, required: true }, sas: 'never-export' };
+  const missingMount = buildDiagnostics(changed, now);
+  assert.strictEqual(missingMount.components.storage.severity, 'ok');
+  assert.strictEqual(missingMount.components.interstitials.severity, 'warn');
+  assert(!JSON.stringify(missingMount).includes('never-export'));
+  require('vm').runInNewContext(source.slice(start, end) + '\nrenderDiagnostics(' + JSON.stringify(missingMount) + ');', context);
+  assert(element('storage-stats').innerHTML.includes('Interstitial storage · warn: Interstitial mount is absent'));
+  assert(element('storage-stats').innerHTML.includes('/mnt/interstitials'));
   assert(!source.includes("api('/api/health')"));
   assert(!source.includes("api('/api/system')"));
   assert(!source.includes("api('/api/storage')"));
@@ -197,7 +231,7 @@ function testDiagnosticsContract() {
   changed.state.controlStatus.churchBlocked = true;
   const stopped = buildDiagnostics(changed, now);
   require('vm').runInNewContext(source.slice(start, end) + '\nrenderDiagnostics(' + JSON.stringify(stopped) + ');', context);
-  assert(element('health-grid').innerHTML.includes('Streamer · ok: Paused for church'));
+  assert(element('health-grid').innerHTML.includes('Streamer · ok: Waiting for church to finish'));
   changed = clone(); changed.player.playbackHealth.status = 'stalled';
   const stalled = buildDiagnostics(changed, now);
   require('vm').runInNewContext(source.slice(start, end) + '\nrenderDiagnostics(' + JSON.stringify(stalled) + ');', context);
@@ -384,6 +418,64 @@ async function testInterstitialSettings() {
   assert.deepStrictEqual((await get()).body, { ...settings, available });
   listingError = new Error('Mount unavailable');
   assert.deepStrictEqual((await get()).body, { ...settings, available: null });
+}
+
+async function testLiveStopTimeRoute() {
+  const now = Math.floor(Date.now() / 1000);
+  const ownerFile = '/run/streamer-youtube-owner.json';
+  const requestFile = '/run/streamer-youtube-stop-time.json';
+  const state = {
+    decision: { observedAt: now }, owner: { events: [{ id: 'live' }] },
+    stopTime: { scope: 'current-owner', defaultAt: now + 300, maximumAt: now + 900,
+      effectiveAt: now + 300, editable: true }
+  };
+  const schedule = JSON.stringify({ scheduleSource: 'youtube', youtube: { provider: 'yt-dlp' } });
+  const files = new Map([
+    ['/etc/yt/mode', 'local'], ['/etc/yt/schedule.json', schedule],
+    ['/etc/yt/youtube-local.json', '{"rolloverEnabled":true}']
+  ]);
+  let active = true;
+  const handler = loadBackend({
+    fs: {
+      existsSync: file => files.has(file),
+      readFileSync(file) { if (!files.has(file)) throw new Error('Missing'); return files.get(file); },
+      writeFileSync(file, content) { files.set(file, content); },
+      renameSync(source, dest) { files.set(dest, files.get(source)); files.delete(source); }
+    },
+    child_process: {
+      execFileSync(command, args) {
+        assert.strictEqual(command, 'systemctl');
+        assert.deepStrictEqual(Array.from(args), ['is-active', '--quiet', 'streamer.service']);
+        if (!active) throw new Error('Streamer stopped');
+      }
+    }
+  });
+  const apply = (stopAt, scope = state.stopTime.scope) => {
+    files.set(ownerFile, JSON.stringify(state));
+    return invokeRoute(handler, 'PUT', '/api/streamer/stop-time', { scope, stopAt });
+  };
+  assert.strictEqual((await apply(now + 600, 'old-owner')).status, 409);
+  assert.strictEqual((await apply(now + 1000)).status, 400);
+  assert.strictEqual((await apply(now - 1)).status, 400);
+  active = false;
+  assert.strictEqual((await apply(now + 600)).status, 409);
+  active = true;
+  state.decision.observedAt -= 90;
+  assert.strictEqual((await apply(now + 600)).status, 409);
+  assert(!files.has(requestFile));
+  state.decision.observedAt = now;
+  assert.strictEqual((await apply(now + 600)).status, 202);
+  const pending = JSON.parse(files.get(requestFile));
+  assert.strictEqual(pending.scope, state.stopTime.scope);
+  assert.strictEqual(pending.stopAt, now + 600);
+  assert(pending.id);
+  assert.strictEqual(files.get('/etc/yt/schedule.json'), schedule);
+  state.stopTime.defaultAt = now - 1;
+  assert.strictEqual((await apply(null)).status, 409);
+  assert.strictEqual(JSON.parse(files.get(requestFile)).id, pending.id);
+  state.stopTime.defaultAt = now + 300;
+  assert.strictEqual((await apply(null)).status, 202);
+  assert.strictEqual(JSON.parse(files.get(requestFile)).stopAt, null);
 }
 
 async function testDeploymentVersion() {
@@ -582,6 +674,14 @@ async function testYouTubeScheduleRoutes() {
   assert.strictEqual(preview.status, 200);
   assert.strictEqual(preview.body.fresh, true);
   assert.strictEqual(preview.body.events[0].eligible, true);
+  const delayed = JSON.parse(files.get('/etc/yt/youtube-schedule.json'));
+  delayed.events[0].start = now - 10800;
+  files.set('/etc/yt/youtube-schedule.json', JSON.stringify(delayed));
+  assert.strictEqual((await invokeRoute(handler, 'GET', '/api/schedule/youtube')).body.events[0].eligible, true);
+  const expired = { ...delayed, events: [{ ...delayed.events[0], end: now - 1 }] };
+  files.set('/etc/yt/youtube-schedule.json', JSON.stringify(expired));
+  assert.strictEqual((await invokeRoute(handler, 'GET', '/api/schedule/youtube')).body.events[0].eligible, false);
+  files.set('/etc/yt/youtube-schedule.json', JSON.stringify(delayed));
   const diagnosticRoute = await invokeRoute(handler, 'GET', '/api/streamer/diagnostics');
   assert.strictEqual(diagnosticRoute.status, 200);
   assert.strictEqual(diagnosticRoute.body.schema_version, 1);
@@ -619,6 +719,142 @@ async function testYouTubeScheduleRoutes() {
   files.set('/etc/yt/mode', 'azure');
   const unavailable = await invokeRoute(handler, 'PUT', '/api/schedule', { scheduleSource: 'youtube', youtube: settings });
   assert.strictEqual(unavailable.status, 400);
+}
+
+async function testManualYouTubeScheduleCheck() {
+  const now = Math.floor(Date.now() / 1000);
+  const schedule = { scheduleSource: 'youtube', youtube: { provider: 'yt-dlp', manualStudioChecks: true } };
+  const fixture = ({ mode = 'local', source = 'youtube', state = 'inactive', retryAt, startFails = false } = {}) => {
+    const files = new Map([
+      ['/etc/yt/mode', mode],
+      ['/etc/yt/schedule.json', JSON.stringify({ ...schedule, scheduleSource: source })],
+      ['/etc/yt/youtube-sync-status.json', JSON.stringify({ ok: !retryAt, checkedAt: now - 60, retryAt })]
+    ]);
+    let finish;
+    let starts = 0;
+    const handler = loadBackend({
+      fs: {
+        readFileSync(file) {
+          if (!files.has(file)) throw new Error('Missing fixture');
+          return files.get(file);
+        },
+        existsSync: file => files.has(file)
+      },
+      child_process: {
+        execFile(command, args, options, callback) {
+          assert.strictEqual(command, 'systemctl');
+          if (args[0] === 'show') {
+            assert.strictEqual(args[1], 'streamer.service');
+            callback(state === 'unknown' ? new Error('Unavailable') : null, `ActiveState=${state}\n`);
+          } else {
+            assert.deepStrictEqual(Array.from(args), ['start', 'youtube-sync.service']);
+            starts++;
+            finish = callback;
+            if (startFails) callback(new Error('Failed to run service'));
+          }
+        }
+      }
+    });
+    const check = () => invokeRoute(handler, 'POST', '/api/schedule/youtube/refresh');
+    return { check, starts: () => starts, finish: () => finish(null), files };
+  };
+  for (const [options, expected, starts] of [
+    [{ mode: 'azure' }, 409, 0],
+    [{ source: 'weekly' }, 409, 0],
+    [{ state: 'active' }, 409, 0],
+    [{ state: 'unknown' }, 503, 0],
+    [{ retryAt: now + 60 }, 429, 0],
+    [{ startFails: true }, 503, 1]
+  ]) {
+    const test = fixture(options);
+    assert.strictEqual((await test.check()).status, expected, JSON.stringify(options));
+    assert.strictEqual(test.starts(), starts);
+  }
+  const test = fixture();
+  const pending = test.check();
+  assert.strictEqual((await test.check()).status, 409, 'two requests must not start two checks');
+  assert.strictEqual(test.starts(), 1);
+  test.files.set('/etc/yt/youtube-sync-status.json', JSON.stringify({ ok: true, checkedAt: now }));
+  test.files.set('/etc/yt/youtube-schedule.json', JSON.stringify({
+    fingerprint: youtubeFingerprint(schedule),
+    keyFingerprint: require('crypto').createHash('sha256')
+      .update(JSON.stringify({ landscape: null, portrait: null })).digest('hex'),
+    fetchedAt: now,
+    events: [{ id: 'new', title: 'New broadcast', profile: 'portrait',
+      start: now + 3600, end: now + 7200, errors: [], status: 'ready' }]
+  }));
+  test.finish();
+  const result = await pending;
+  assert.strictEqual(result.status, 200);
+  assert.strictEqual(result.body.sync.checkedAt, now);
+  assert.strictEqual(result.body.events[0].title, 'New broadcast');
+  assert.strictEqual(result.body.events[0].eligible, true);
+
+  const skipped = test.check();
+  await Promise.resolve();
+  test.finish();
+  assert.strictEqual((await skipped).status, 503, 'systemd no-op is not a successful fresh check');
+
+  const failed = test.check();
+  await Promise.resolve();
+  test.files.set('/etc/yt/youtube-sync-status.json', JSON.stringify({
+    ok: false, checkedAt: now + 1, retryAt: now + 60, error: 'YouTube discovery failed'
+  }));
+  test.finish();
+  assert.strictEqual((await failed).body.error, 'YouTube discovery failed');
+  assert.strictEqual((await test.check()).status, 429);
+}
+
+async function testManualYouTubeScheduleButton() {
+  const source = require('fs').readFileSync(require.resolve('../web/frontend/app.js'), 'utf8');
+  const fragment = source.slice(source.indexOf('function renderYouTubeScheduleCheck()'), source.indexOf('function schedulePresentation('));
+  const elements = new Map();
+  const element = id => {
+    if (!elements.has(id)) elements.set(id, { setAttribute(key, value) { this[key] = value; } });
+    return elements.get(id);
+  };
+  let requests = 0;
+  let resolve;
+  const context = require('vm').createContext({
+    scheduleTimes: { youtubeAvailable: true, scheduleSource: 'youtube' },
+    lastStreamerSnapshot: { state: 'inactive' }, playbackUnavailable: false,
+    currentDiagnostics: { next_action: { action: 'scheduled_start' } },
+    youtubeScheduleCheckPending: false, youtubeSchedulePreview: null,
+    document: { getElementById: element }, fmtDate: String,
+    showStatus(node, text) { node.textContent = text; },
+    renderYouTubePreview(data) { context.youtubeSchedulePreview = data; },
+    async loadDiagnostics() {},
+    api(route, opts) {
+      assert.strictEqual(route, '/api/schedule/youtube/refresh');
+      assert.strictEqual(opts.method, 'POST');
+      requests++;
+      return new Promise(done => { resolve = done; });
+    }
+  });
+  require('vm').runInContext(fragment, context);
+  const button = element('check-youtube-schedule');
+  context.renderYouTubeScheduleCheck();
+  assert.strictEqual(button.hidden, false);
+  const pending = context.checkYouTubeSchedule();
+  await context.checkYouTubeSchedule();
+  assert.strictEqual(requests, 1);
+  assert.strictEqual(button['aria-disabled'], 'true');
+  resolve({ sync: { checkedAt: 123, ok: true }, events: [] });
+  await pending;
+  assert.strictEqual(button['aria-disabled'], 'false');
+  assert.match(element('youtube-last-checked').textContent, /Last YouTube check: 123000/);
+  assert.match(element('youtube-schedule-check-status').textContent, /No eligible broadcasts/);
+  for (const [player, times, unavailable] of [
+    [{ state: 'active' }, context.scheduleTimes, false],
+    [{ state: 'inactive', queueHold: true }, context.scheduleTimes, false],
+    [{ state: 'inactive' }, { youtubeAvailable: true, scheduleSource: 'weekly' }, false],
+    [{ state: 'inactive' }, { youtubeAvailable: false, scheduleSource: 'youtube' }, false],
+    [{ state: 'inactive' }, context.scheduleTimes, true]
+  ]) {
+    Object.assign(context, { lastStreamerSnapshot: player, scheduleTimes: times, playbackUnavailable: unavailable });
+    context.renderYouTubeScheduleCheck();
+    assert.strictEqual(button.hidden, true);
+  }
 }
 
 function testProgressiveQueueDisplay() {
@@ -754,15 +990,20 @@ function liveBackend(options = {}) {
       unlinkSync(filename) { files.delete(filename); }
     },
     child_process: {
-      execFileSync(command) {
+      execFileSync(command, args) {
         calls.push(command);
+        if (command === 'systemctl' && args[0] === 'show') {
+          if (options.serviceError) throw new Error('systemctl unavailable');
+          return options.active === false ? 'inactive\n' : 'active\n';
+        }
         if (command === 'systemctl' && options.active === false) throw new Error('Stopped');
         return '10';
       },
       execFile(command, args, opts, callback) {
         calls.push(command);
         if (options.onExecFile) options.onExecFile(command, args);
-        callback(options.serviceError ? new Error('systemctl unavailable') : null, 'ActiveState=active\n');
+        callback(options.serviceError ? new Error('systemctl unavailable') : null,
+          `ActiveState=${options.active === false ? 'inactive' : 'active'}\n`);
       }
     },
     setInterval: options.setInterval,
@@ -808,6 +1049,81 @@ async function testManualOutputControls() {
   assert.strictEqual(start.status, 200);
   assert.deepStrictEqual(serviceCalls.at(-1), ['systemctl', ['start', 'streamer.service']]);
   assert(!fixture.files.has('/run/streamer-active-landscape'));
+}
+
+async function testCancelChurchResume() {
+  const fixture = liveBackend({ active: false });
+  const ownerFile = '/run/streamer-youtube-owner.json';
+  const cancelFile = '/run/streamer-youtube-cancel-resume.json';
+  const now = Date.now() / 1000;
+  const state = { decision: { command: 'HOLD', observedAt: now - 1 },
+    owner: { events: [{ id: 'broadcast' }] },
+    handoff: { reason: 'church', disconnectedAt: now - 35, ids: ['broadcast'], completed: [] } };
+  fixture.files.set('/etc/yt/mode', 'local');
+  fixture.files.set('/etc/yt/schedule.json', JSON.stringify({ scheduleSource: 'youtube', youtube: { provider: 'yt-dlp' } }));
+  fixture.files.set('/etc/yt/youtube-local.json', JSON.stringify({ rolloverEnabled: true, resumeChurchLive: true }));
+  fixture.files.set(ownerFile, JSON.stringify(state));
+  const scope = [state.handoff.disconnectedAt, ['broadcast']];
+  const cancelResume = handler => invokeRoute(handler, 'POST', '/api/streamer/cancel-resume', { scope });
+  const running = liveBackend();
+  for (const file of ['/etc/yt/mode', '/etc/yt/schedule.json', '/etc/yt/youtube-local.json', ownerFile]) {
+    running.files.set(file, fixture.files.get(file));
+  }
+  assert.strictEqual((await cancelResume(running.handler)).status, 409, 'already resumed playback requires Stop now');
+  assert(!running.files.has(cancelFile));
+  const snapshot = async () => (await invokeRoute(fixture.handler, 'GET', '/api/streamer')).body;
+  assert.deepStrictEqual((await snapshot()).churchPauseScope, scope);
+  const cancel = request => invokeRoute(fixture.handler, 'POST', '/api/streamer/cancel-resume', { scope: request });
+  assert.strictEqual((await cancel([now - 60, ['broadcast']])).status, 409, 'stale scope must not cancel a different pause');
+  assert(!fixture.files.has(cancelFile));
+  assert.strictEqual((await cancel(scope)).status, 202);
+  assert.deepStrictEqual(JSON.parse(fixture.files.get(cancelFile)), scope);
+  assert.strictEqual((await snapshot()).churchPauseScope, null, 'hide the action while cancellation is pending');
+  assert.deepStrictEqual(JSON.parse(fixture.files.get(ownerFile)), state, 'only the scheduler may change ownership');
+  assert(!fixture.files.has('/run/streamer-manual-stop'), 'future scheduled broadcasts must not be suppressed');
+  fixture.files.delete(cancelFile);
+  state.handoff.completed = ['broadcast'];
+  fixture.files.set(ownerFile, JSON.stringify(state));
+  assert.strictEqual((await snapshot()).churchPauseScope, null);
+  assert.strictEqual((await cancel(scope)).status, 409, 'an ended broadcast has no resume to cancel');
+}
+
+async function testPausedPlaybackControls() {
+  const source = require('fs').readFileSync(require.resolve('../web/frontend/app.js'), 'utf8');
+  const controls = source.slice(source.indexOf('function renderPlaybackControls('), source.indexOf('\nfunction renderOutputControls('));
+  const handlerStart = source.indexOf("document.getElementById('streamer-stop').addEventListener");
+  const handler = source.slice(handlerStart, source.indexOf("\ndocument.getElementById('streamer-skip')", handlerStart));
+  const elements = new Map();
+  const element = id => {
+    if (!elements.has(id)) elements.set(id, { addEventListener(_, fn) { this.click = fn; } });
+    return elements.get(id);
+  };
+  const calls = [];
+  const inactive = { active: false, state: 'inactive' };
+  const scope = [1, ['broadcast']];
+  const context = require('vm').createContext({
+    document: { getElementById: element }, manualActionPending: false, pendingQueueAction: null,
+    outputSnapshot: inactive, confirmPlayback: async () => true,
+    runPlaybackCommand: async request => request(),
+    api: (url, options) => calls.push([url, options.body && JSON.parse(options.body)])
+  });
+  require('vm').runInContext(controls + handler, context);
+  const stop = element('streamer-stop');
+  context.renderPlaybackControls(inactive);
+  assert.strictEqual(stop.hidden, true);
+  context.outputSnapshot = { ...inactive, churchPauseScope: scope };
+  context.renderPlaybackControls(context.outputSnapshot);
+  assert.strictEqual(stop.textContent, 'Cancel resume');
+  assert(!stop.hidden && !stop.disabled && element('streamer-skip').hidden && element('streamer-stop-after').hidden);
+  await stop.click({ currentTarget: stop });
+  assert.deepStrictEqual(calls, [['/api/streamer/cancel-resume', { scope }]]);
+  context.confirmPlayback = async () => {
+    context.outputSnapshot = { state: 'active', active: true };
+    context.renderPlaybackControls(context.outputSnapshot);
+    return true;
+  };
+  await stop.click({ currentTarget: stop });
+  assert.strictEqual(calls.length, 1, 'a changed playback state cannot turn resume cancellation into Stop now');
 }
 
 async function testLiveCommands() {
@@ -1003,6 +1319,7 @@ async function testSharedEvents() {
 }
 
 (async () => {
+  await testLiveStopTimeRoute();
   await testInterstitialSettings();
   await testDeploymentVersion();
   await testSkipRoute(true, false);
@@ -1013,9 +1330,13 @@ async function testSharedEvents() {
   await testUpdateResult(null, 'Update complete\n');
   await testLocalPlaylistSave();
   await testYouTubeScheduleRoutes();
+  await testManualYouTubeScheduleCheck();
+  await testManualYouTubeScheduleButton();
   testProgressiveQueueDisplay();
   await testLiveCommands();
   await testManualOutputControls();
+  await testCancelChurchResume();
+  await testPausedPlaybackControls();
   await testLiveSnapshotAndSavedOnly();
   testMeasuredHealth();
   testStaleProgressAndCollectorFailure();

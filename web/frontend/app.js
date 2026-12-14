@@ -105,7 +105,9 @@ function playbackPresentation(player, diagnostics, unavailable) {
   if (!player.active) {
     if (intent?.intentional_pause && scheduling?.church_blocked && !scheduling.stale &&
         diagnostics.next_action.action === 'wait_for_kiosk_failover') {
-      return { tone: 'warn', label: 'Paused for church', note: 'Playback is intentionally stopped until kiosk failover.' };
+      return player.churchPauseScope
+        ? { tone: 'warn', label: 'Paused for church', note: 'Playback may resume after kiosk failover.' }
+        : { tone: 'warn', label: 'Waiting for church to finish', note: 'Scheduled playback is on hold until kiosk failover.' };
     }
     return { tone: 'off', label: player.queueHold ? 'Stopped · queue hold' : 'Streamer stopped',
       note: intent?.reason || 'Start manually or wait for the next scheduled start.' };
@@ -134,6 +136,7 @@ function renderPlaybackOverview() {
   uptime.hidden = !lastStreamerSnapshot?.active || !Number.isFinite(lastStreamerSnapshot.uptimeSeconds);
   if (!uptime.hidden) uptime.textContent = `${playbackUnavailable ? 'Last known uptime' : 'Streamer uptime'} ${fmtDuration(lastStreamerSnapshot.uptimeSeconds)}`;
   document.getElementById('now-playing-label').textContent = playbackUnavailable ? 'Last known title' : 'Now playing';
+  renderYouTubeScheduleCheck();
 }
 
 function renderOutputPreview() {
@@ -475,10 +478,14 @@ function renderPlaybackControls(data) {
   const stopAfter = document.getElementById('streamer-stop-after');
   const skip = document.getElementById('streamer-skip');
   const start = document.getElementById('streamer-start');
+  const paused = !data.active && !!data.churchPauseScope;
   start.hidden = data.active;
-  stop.hidden = stopAfter.hidden = skip.hidden = !data.active;
-  stop.disabled = stopAfter.disabled = !known || !data.active || manualActionPending;
-  skip.disabled = stop.disabled || !!pendingQueueAction || !!data.queue?.pending;
+  stopAfter.hidden = skip.hidden = !data.active;
+  stop.hidden = !data.active && !paused;
+  stop.disabled = !known || (!data.active && !paused) || manualActionPending;
+  stop.textContent = paused ? 'Cancel resume' : 'Stop now';
+  stopAfter.disabled = !known || !data.active || manualActionPending;
+  skip.disabled = stopAfter.disabled || !!pendingQueueAction || !!data.queue?.pending;
   stopAfter.textContent = data.stopPending ? 'Cancel scheduled stop' : 'Stop after current';
 }
 
@@ -527,9 +534,13 @@ function confirmPlayback(title, message, action, destructive = false) {
   document.getElementById('playback-confirm-copy').textContent = message;
   submit.textContent = action;
   submit.classList.toggle('danger', destructive);
-  dialog.returnValue = 'cancel';
+  dialog.returnValue = '';
   return new Promise(resolve => {
-    dialog.addEventListener('close', () => resolve(dialog.returnValue === 'accept'), { once: true });
+    dialog.addEventListener('close', () => {
+      const accepted = dialog.returnValue === 'accept';
+      dialog.returnValue = '';
+      resolve(accepted);
+    }, { once: true });
     dialog.showModal();
   });
 }
@@ -582,9 +593,20 @@ document.getElementById('streamer-start').addEventListener('click', async () => 
 
 document.getElementById('streamer-stop').addEventListener('click', async event => {
   const button = event.currentTarget;
+  const scope = outputSnapshot.churchPauseScope;
+  if (scope) {
+    if (!await confirmPlayback('Cancel automatic resume?',
+      'The streamer will not resume this broadcast after church. Other scheduled broadcasts are unchanged.',
+      'Cancel resume', true) || button.disabled ||
+      JSON.stringify(scope) !== JSON.stringify(outputSnapshot.churchPauseScope)) return;
+    await runPlaybackCommand(() => api('/api/streamer/cancel-resume', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ scope })
+    }), 'Cancelling resume…', 'Resume cancellation requested.');
+    return;
+  }
   if (!await confirmPlayback('Stop playback now?',
     'This interrupts the current video and may end the YouTube broadcast. To finish the video first, cancel and use Stop after current.',
-    'Stop now', true) || button.disabled) return;
+    'Stop now', true) || button.disabled || !outputSnapshot.active) return;
   await runPlaybackCommand(() => api('/api/streamer/stop', { method: 'POST' }),
     'Stopping playback…', 'Streamer stopped.');
 });
@@ -710,7 +732,6 @@ document.getElementById('settings-form').addEventListener('submit', async (e) =>
   } catch (e) { showStatus(status, e.message, false); }
 });
 
-/* ── Playlist / Videos ───────────────────────────────────────────── */
 const interstitialSettings = document.getElementById('interstitial-settings');
 const interstitialFields = document.getElementById('interstitial-fields');
 const interstitialEnabled = document.getElementById('interstitial-enabled');
@@ -721,12 +742,15 @@ const interstitialRefresh = document.getElementById('interstitial-refresh');
 const interstitialAdd = document.getElementById('interstitial-add');
 const interstitialLibraryStatus = document.getElementById('interstitial-library-status');
 const interstitialStatus = document.getElementById('interstitial-status');
+const interstitialOrderStatus = document.getElementById('interstitial-order-status');
+const interstitialEnableError = document.getElementById('interstitial-enable-error');
 let interstitialOrder = [];
 let interstitialLibrary = null;
 let interstitialLoaded = false;
 
 function renderInterstitials() {
-  const profiles = new Map((interstitialLibrary || []).map(clip => [clip.name, clip.profiles.join(', ')]));
+  const profiles = new Map((interstitialLibrary || []).map(clip =>
+    [clip.name, clip.profiles.join(' and ').replace(/^./, letter => letter.toUpperCase())]));
   const previous = interstitialPicker.value;
   const choices = [...profiles.keys()].filter(name => !interstitialOrder.includes(name));
   interstitialPicker.replaceChildren(...choices.map(name => new Option(`${name} (${profiles.get(name)})`, name)));
@@ -741,21 +765,32 @@ function renderInterstitials() {
   } else {
     interstitialLibraryStatus.textContent = '';
   }
-  document.getElementById('interstitial-empty').hidden = interstitialOrder.length > 0;
+  interstitialList.hidden = !interstitialOrder.length;
+  document.getElementById('interstitial-empty').hidden = !interstitialList.hidden;
   interstitialList.innerHTML = interstitialOrder.map((name, index) => {
-    const buttons = [['up', 'Move up', index === 0], ['down', 'Move down', index === interstitialOrder.length - 1],
-      ['remove', 'Remove', false]];
+    const shifts = [['up', 'Move up', index === 0], ['down', 'Move down', index === interstitialOrder.length - 1]];
     const labelName = esc(name).replaceAll('"', '&quot;');
-    return `<li><bdi>${esc(name)}</bdi> <span class="hint">(${esc(profiles.get(name) ||
-      (interstitialLibrary === null ? 'availability unknown' : 'missing'))})</span>
-      <div class="interstitial-actions">${buttons.map(([action, label, disabled]) =>
-        `<button type="button" class="secondary" data-action="${action}" data-index="${index}"
-          aria-label="${label} ${labelName}" ${disabled ? 'disabled' : ''}>${label}</button>`).join('')}</div></li>`;
+    const profile = profiles.get(name) || (interstitialLibrary === null ? 'Availability unknown' : 'Clip missing');
+    return `<li><div class="interstitial-row">
+      <div class="interstitial-clip"><bdi>${esc(name)}</bdi><span class="hint">${esc(profile)}</span></div>
+      <div class="interstitial-row-actions">
+        <div class="interstitial-reorder">${shifts.map(([action, label, disabled]) =>
+          `<button type="button" class="interstitial-shift" data-action="${action}" data-index="${index}"
+            aria-label="${label} ${labelName}" title="${label}" ${disabled ? 'disabled' : ''}>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+              stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="M12 19V5m-6 6 6-6 6 6"/>
+            </svg>
+          </button>`).join('')}</div>
+        <button type="button" data-action="remove" data-index="${index}" aria-label="Remove ${labelName} from rotation">Remove</button>
+      </div>
+    </div></li>`;
   }).join('');
 }
 
 async function loadInterstitials() {
   if (interstitialRefresh.disabled) return;
+  const restoreRefreshFocus = document.activeElement === interstitialRefresh;
   interstitialRefresh.disabled = true;
   interstitialLibraryStatus.textContent = 'Checking interstitial storage…';
   try {
@@ -772,25 +807,38 @@ async function loadInterstitials() {
   } catch (e) {
     interstitialLibraryStatus.textContent = interstitialLoaded ?
       `Could not refresh clips: ${e.message}` : `Could not load interstitial settings. Close and reopen this section to retry. ${e.message}`;
-  } finally { interstitialRefresh.disabled = false; }
+  } finally {
+    interstitialRefresh.disabled = false;
+    if (restoreRefreshFocus && document.activeElement === document.body) interstitialRefresh.focus();
+  }
 }
 
 interstitialSettings.addEventListener('toggle', () => {
   if (interstitialSettings.open && !interstitialLoaded) loadInterstitials();
 });
 interstitialRefresh.addEventListener('click', loadInterstitials);
+
+function clearInterstitialEnableError() {
+  interstitialEnabled.removeAttribute('aria-invalid');
+  interstitialEnableError.textContent = '';
+}
+
+interstitialEnabled.addEventListener('change', clearInterstitialEnableError);
 interstitialAdd.addEventListener('click', () => {
   const name = interstitialPicker.value;
   if (!name || interstitialOrder.includes(name) || interstitialOrder.length >= 50) return;
   interstitialOrder.push(name);
+  clearInterstitialEnableError();
   renderInterstitials();
-  if (interstitialAdd.disabled) interstitialList.lastElementChild.querySelector('[data-action="remove"]').focus();
+  interstitialOrderStatus.textContent = `Added ${name} to the rotation.`;
+  if (interstitialAdd.disabled) interstitialList.lastElementChild.querySelector('button:not(:disabled)').focus();
 });
 interstitialList.addEventListener('click', (e) => {
   const button = e.target.closest('button[data-action]');
   if (!button) return;
   const { action, index } = button.dataset;
   const from = Number(index);
+  const name = interstitialOrder[from];
   let to = from;
   if (action === 'remove') {
     interstitialOrder.splice(from, 1);
@@ -801,6 +849,8 @@ interstitialList.addEventListener('click', (e) => {
     [interstitialOrder[from], interstitialOrder[to]] = [interstitialOrder[to], interstitialOrder[from]];
   }
   renderInterstitials();
+  interstitialOrderStatus.textContent = action === 'remove' ?
+    `Removed ${name} from the rotation.` : `Moved ${name} to position ${to + 1}.`;
   const row = interstitialList.children[to];
   (row?.querySelector(`[data-action="${action}"]:not(:disabled)`) ||
     row?.querySelector('button:not(:disabled)') ||
@@ -809,7 +859,9 @@ interstitialList.addEventListener('click', (e) => {
 document.getElementById('interstitial-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   if (interstitialEnabled.checked && !interstitialOrder.length) {
-    showStatus(interstitialStatus, 'Add at least one clip before enabling interstitials.', false, true);
+    interstitialEnabled.setAttribute('aria-invalid', 'true');
+    interstitialEnableError.textContent = 'Add a clip to the rotation before enabling interstitials.';
+    interstitialEnabled.focus();
     return;
   }
   const settings = { enabled: interstitialEnabled.checked, intervalMinutes: interstitialInterval.valueAsNumber, clips: interstitialOrder };
@@ -820,9 +872,13 @@ document.getElementById('interstitial-form').addEventListener('submit', async (e
       body: JSON.stringify(settings) });
     showStatus(interstitialStatus, 'Interstitial settings saved. Changes apply at the next recording gap.', true);
   } catch (e) { showStatus(interstitialStatus, e.message, false, true); }
-  finally { interstitialFields.disabled = false; }
+  finally {
+    interstitialFields.disabled = false;
+    if (document.activeElement === document.body) e.submitter?.focus();
+  }
 });
 
+/* ── Playlist / Videos ───────────────────────────────────────────── */
 
 let videoData = [];
 let sortableInstance = null;
@@ -1174,6 +1230,49 @@ let scheduleData = { timezone: 'UTC', events: [] };
 let activeScheduleSource = 'weekly';
 let scheduleTimes = null;
 let youtubeSchedulePreview = null;
+let youtubeScheduleCheckPending = false;
+
+function renderYouTubeScheduleCheck() {
+  const youtube = scheduleTimes?.youtubeAvailable && scheduleTimes.scheduleSource === 'youtube';
+  const action = currentDiagnostics?.next_action?.action;
+  const canCheck = youtube && !playbackUnavailable && lastStreamerSnapshot?.state === 'inactive' &&
+    !lastStreamerSnapshot.queueHold &&
+    !['wait_for_operator_release', 'wait_for_kiosk_failover', 'await_studio_confirmation'].includes(action);
+  const button = document.getElementById('check-youtube-schedule');
+  button.hidden = !canCheck;
+  button.setAttribute('aria-disabled', String(youtubeScheduleCheckPending));
+  const freshness = document.getElementById('youtube-last-checked');
+  freshness.hidden = !youtube;
+  const sync = youtubeSchedulePreview?.sync;
+  const checkTime = sync?.checkedAt;
+  const detail = Number.isFinite(checkTime)
+    ? `Last YouTube check: ${fmtDate(checkTime * 1000)}${sync.ok ? '' : ' (failed)'}.`
+    : 'No YouTube check reported yet.';
+  const retry = sync?.retryAt > Date.now() / 1000 ? ` Retry after ${fmtDate(sync.retryAt * 1000)}.` : '';
+  if (freshness.textContent !== detail + retry) freshness.textContent = detail + retry;
+}
+
+async function checkYouTubeSchedule() {
+  const button = document.getElementById('check-youtube-schedule');
+  if (youtubeScheduleCheckPending || button.hidden) return;
+  const status = document.getElementById('youtube-schedule-check-status');
+  youtubeScheduleCheckPending = true;
+  renderYouTubeScheduleCheck();
+  showStatus(status, 'Checking YouTube for scheduled broadcasts…', null, true);
+  try {
+    const data = await api('/api/schedule/youtube/refresh', { method: 'POST' });
+    renderYouTubePreview(data);
+    await loadDiagnostics();
+    showStatus(status, data.events.some(event => event.eligible)
+      ? 'Schedule checked.' : 'Schedule checked. No eligible broadcasts found.', true, true);
+  } catch (error) {
+    showStatus(status, error.message, false, true);
+    await loadYouTubePreview();
+  } finally {
+    youtubeScheduleCheckPending = false;
+    renderYouTubeScheduleCheck();
+  }
+}
 
 function schedulePresentation(times, diagnostics, youtubePreview) {
   const source = times?.scheduleSource || diagnostics?.components.scheduling?.source;
@@ -1223,6 +1322,7 @@ function renderScheduleOverview() {
   document.getElementById('next-start').textContent = summary.nextStart ? fmtDate(summary.nextStart) : 'Not available';
   document.getElementById('next-stop').textContent = summary.nextStop ? fmtDate(summary.nextStop) : 'Not available';
   document.querySelector('.schedule-next').hidden = !summary.nextStart && !summary.nextStop;
+  renderYouTubeScheduleCheck();
 }
 
 async function refreshScheduleOverview() {
@@ -1239,6 +1339,100 @@ async function refreshScheduleOverview() {
     renderScheduleOverview();
   }
 }
+
+const liveStopPanel = document.getElementById('live-stop-time');
+const liveStopForm = document.getElementById('live-stop-time-form');
+const liveStopInput = document.getElementById('live-stop-at');
+const liveStopSave = document.getElementById('save-live-stop-time');
+const liveStopReset = document.getElementById('reset-live-stop-time');
+const liveStopError = document.getElementById('live-stop-time-error');
+const liveStopStatus = document.getElementById('live-stop-time-status');
+let liveStopControl = null;
+let liveStopDirty = false;
+let liveStopSaving = false;
+
+function stopTimeLabel(seconds) {
+  return new Date(seconds * 1000).toLocaleString(undefined, {
+    month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short'
+  });
+}
+
+function stopTimeInputValue(seconds) {
+  const date = new Date(seconds * 1000);
+  return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+}
+
+function renderLiveStopTime(data) {
+  const stop = data?.components.scheduling?.stop_time;
+  const scopeChanged = stop?.scope !== liveStopControl?.scope;
+  const effectiveChanged = stop?.effectiveAt !== liveStopControl?.effectiveAt;
+  liveStopControl = stop || null;
+  liveStopPanel.hidden = !stop;
+  if (scopeChanged) {
+    liveStopPanel.open = false;
+    liveStopDirty = false;
+    liveStopInput.removeAttribute('aria-invalid');
+    liveStopError.textContent = '';
+  }
+  if (!stop) return;
+  if ((scopeChanged || effectiveChanged) && !liveStopDirty && document.activeElement !== liveStopInput) {
+    liveStopInput.value = stopTimeInputValue(stop.effectiveAt);
+  }
+  const locked = !stop.editable || stop.pending || liveStopSaving;
+  liveStopInput.disabled = locked;
+  liveStopSave.disabled = locked || !liveStopDirty;
+  liveStopReset.hidden = stop.overrideAt === null;
+  liveStopReset.disabled = locked || stop.defaultAt <= Date.now() / 1000;
+  document.getElementById('live-stop-time-limit').textContent =
+    `Automatic: ${stopTimeLabel(stop.defaultAt)}. Latest allowed: ${stopTimeLabel(stop.maximumAt)}.`;
+  if (!liveStopSaving) {
+    liveStopStatus.textContent = stop.pending ? 'Waiting for the scheduler to apply the change.' :
+      !stop.editable ? 'The cutoff cannot be edited until fresh live-broadcast status is available.' :
+        `${stop.overrideAt === null ? 'Automatic cutoff' : 'One-time cutoff'}: ${stopTimeLabel(stop.effectiveAt)}.`;
+  }
+}
+
+liveStopInput.addEventListener('input', () => {
+  liveStopDirty = !!liveStopControl && liveStopInput.value !== stopTimeInputValue(liveStopControl.effectiveAt);
+  liveStopSave.disabled = liveStopInput.disabled || !liveStopDirty;
+  liveStopInput.removeAttribute('aria-invalid');
+  liveStopError.textContent = '';
+});
+
+async function setLiveStopTime(stopAt, button) {
+  const stop = liveStopControl;
+  if (!stop?.editable || stop.pending || liveStopSaving) return;
+  if (stopAt !== null && (!Number.isFinite(stopAt) || stopTimeInputValue(stopAt) !== liveStopInput.value ||
+      stopAt <= Date.now() / 1000 || stopAt > stop.maximumAt)) {
+    liveStopInput.setAttribute('aria-invalid', 'true');
+    liveStopError.textContent = 'Choose a future time no later than the latest allowed cutoff.';
+    liveStopInput.focus();
+    return;
+  }
+  liveStopError.textContent = '';
+  liveStopSaving = true;
+  liveStopInput.disabled = liveStopReset.disabled = liveStopSave.disabled = true;
+  liveStopStatus.textContent = 'Sending stop time to the scheduler.';
+  try {
+    await api('/api/streamer/stop-time', { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: stop.scope, stopAt }) });
+    liveStopDirty = false;
+  } catch (error) {
+    liveStopError.textContent = error.message;
+  } finally {
+    liveStopSaving = false;
+    await loadDiagnostics();
+    if (!liveStopPanel.hidden && document.activeElement === document.body) {
+      (button.disabled || button.hidden ? liveStopPanel.querySelector('summary') : button).focus();
+    }
+  }
+}
+
+liveStopForm.addEventListener('submit', event => {
+  event.preventDefault();
+  setLiveStopTime(Date.parse(liveStopInput.value) / 1000, liveStopSave);
+});
+liveStopReset.addEventListener('click', () => setLiveStopTime(null, liveStopReset));
 
 function populateTimezoneDropdown(selectId, selectedTz) {
   const select = document.getElementById(selectId);
@@ -1320,49 +1514,53 @@ function renderYouTubeRules() {
   }));
 }
 
-async function loadYouTubePreview() {
+function renderYouTubePreview(data) {
   const status = document.getElementById('youtube-sync-status');
-  try {
-    const data = await api('/api/schedule/youtube');
-    youtubeSchedulePreview = data;
-    renderScheduleOverview();
-    const age = data.ageSeconds === null ? 'no successful snapshot' : `${Math.round(data.ageSeconds / 60)} min old`;
-    const connection = data.provider === 'yt-dlp' ? 'Public discovery; no Google sign-in required' :
-      data.authorized ? 'Credentials configured' : 'Google authorization required';
-    const runtime = Number.isFinite(data.sync?.durationSeconds) ? ` Last scan: ${data.sync.durationSeconds}s.` : '';
-    status.textContent = !data.available ? 'Available in local mode only.' :
-      `${connection}; ${data.fresh ? 'fresh discovery' : 'discovery unavailable or stale'} (${age}). ` +
-      `${data.enabled ? 'Automatic scheduling enabled.' : 'Preview only; Weekly schedule remains selected.'}${runtime} ${data.sync?.error || ''}`;
-    if (data.available && data.owned) {
-      status.textContent += ` Owned session ${data.owned.stopping ? 'stopping' : `ends ${fmtDate(data.owned.end)}`}.`;
-    }
-    if (data.control?.enabled) {
-      status.textContent += ` Rollover enabled; minimum disconnect ${data.control.minimumDisconnectSeconds}s, with verified old-event completion.`;
-      if (data.control.churchBlocked) status.textContent += ' Church service: paused until VLC-to-browser failover.';
-      else if (!data.control.calendarReady) status.textContent += ' Local calendar unavailable: new starts blocked.';
-      if (data.control.waiting) status.textContent += ' Waiting before a replacement broadcast can start.';
-    }
-    const rows = data.events.map(event => {
-      const feedback = event.errors.length ? event.errors.join('; ') :
-        event.eligible ? 'Eligible' : `Not eligible for a new start (${event.lifecycle || 'unknown'})`;
-      return `<tr><td><a href="https://www.youtube.com/watch?v=${encodeURIComponent(event.id)}" target="_blank" rel="noopener noreferrer">${esc(event.title)}</a></td>
-        <td>${esc(event.profile)}</td><td>${esc(fmtDate(event.start))}</td><td>${esc(fmtDate(event.end))}</td>
-        <td>${esc(event.lifecycle || 'unknown')}; ${esc(feedback)}</td></tr>`;
-    }).join('');
-    document.getElementById('youtube-events').innerHTML = rows ?
-      `<table class="schedule-table"><tr><th>Broadcast</th><th>Output</th><th>Start</th><th>End</th><th>Status</th></tr>${rows}</table>` :
-      `<p class="hint">${data.ageSeconds === null ? 'No successful discovery yet.' : 'No matching broadcasts in the last successful discovery.'}</p>`;
-    if (data.activeBroadcasts?.length) {
-      document.getElementById('youtube-events').innerHTML += '<p class="hint">Publicly active now: ' +
-        data.activeBroadcasts.map(event => esc(event.title)).join('; ') + '. Existing live broadcasts are never taken over.</p>';
-    }
-  } catch (error) {
-    youtubeSchedulePreview = null;
-    renderScheduleOverview();
-    status.textContent = error.message;
+  youtubeSchedulePreview = data;
+  renderScheduleOverview();
+  const age = data.ageSeconds === null ? 'no successful snapshot' : `${Math.round(data.ageSeconds / 60)} min old`;
+  const connection = data.provider === 'yt-dlp' ? 'Public discovery; no Google sign-in required' :
+    data.authorized ? 'Credentials configured' : 'Google authorization required';
+  const runtime = Number.isFinite(data.sync?.durationSeconds) ? ` Last scan: ${data.sync.durationSeconds}s.` : '';
+  status.textContent = !data.available ? 'Available in local mode only.' :
+    `${connection}; ${data.fresh ? 'fresh discovery' : 'discovery unavailable or stale'} (${age}). ` +
+    `${data.enabled ? 'Automatic scheduling enabled.' : 'Preview only; Weekly schedule remains selected.'}${runtime} ${data.sync?.error || ''}`;
+  if (data.available && data.owned) {
+    status.textContent += ` Owned session ${data.owned.stopping ? 'stopping' : `ends ${fmtDate(data.owned.end)}`}.`;
+  }
+  if (data.control?.enabled) {
+    status.textContent += ` Rollover enabled; minimum disconnect ${data.control.minimumDisconnectSeconds}s, with verified old-event completion.`;
+    if (data.control.churchBlocked) status.textContent += ' Church service: paused until VLC-to-browser failover.';
+    else if (!data.control.calendarReady) status.textContent += ' Local calendar unavailable: new starts blocked.';
+    if (data.control.waiting) status.textContent += ' Waiting before a replacement broadcast can start.';
+  }
+  const rows = data.events.map(event => {
+    const feedback = event.errors.length ? event.errors.join('; ') :
+      event.eligible ? 'Eligible' : `Not eligible for a new start (${event.lifecycle || 'unknown'})`;
+    return `<tr><td><a href="https://www.youtube.com/watch?v=${encodeURIComponent(event.id)}" target="_blank" rel="noopener noreferrer">${esc(event.title)}</a></td>
+      <td>${esc(event.profile)}</td><td>${esc(fmtDate(event.start))}</td><td>${esc(fmtDate(event.end))}</td>
+      <td>${esc(event.lifecycle || 'unknown')}; ${esc(feedback)}</td></tr>`;
+  }).join('');
+  document.getElementById('youtube-events').innerHTML = rows ?
+    `<table class="schedule-table"><tr><th>Broadcast</th><th>Output</th><th>Start</th><th>End</th><th>Status</th></tr>${rows}</table>` :
+    `<p class="hint">${data.ageSeconds === null ? 'No successful discovery yet.' : 'No matching broadcasts in the last successful discovery.'}</p>`;
+  if (data.activeBroadcasts?.length) {
+    document.getElementById('youtube-events').innerHTML += '<p class="hint">Publicly active now: ' +
+      data.activeBroadcasts.map(event => esc(event.title)).join('; ') + '. Existing live broadcasts are never taken over.</p>';
   }
 }
 
+async function loadYouTubePreview() {
+  try {
+    renderYouTubePreview(await api('/api/schedule/youtube'));
+  } catch (error) {
+    youtubeSchedulePreview = null;
+    renderScheduleOverview();
+    document.getElementById('youtube-sync-status').textContent = error.message;
+  }
+}
+
+document.getElementById('check-youtube-schedule').addEventListener('click', checkYouTubeSchedule);
 document.getElementById('add-youtube-rule').addEventListener('click', () => {
   collectYouTubeRules();
   youtubeSettings.rules.push({ title: '', profile: 'landscape', durationSeconds: 28800 });
@@ -1997,7 +2195,7 @@ function diagnosticSection(id, label, component, expanded, fields = component, c
 
 function renderDiagnostics(data) {
   if (data.schema_version !== 1 || !data.components || !data.next_action) throw new Error('Unsupported diagnostics');
-  const { playback, encoder, services, scheduling, resources, storage, auth } = data.components;
+  const { playback, encoder, services, scheduling, resources, storage, interstitials, auth } = data.components;
   const containers = ['health-grid', 'system-stats', 'storage-stats'].map(id => document.getElementById(id));
   const focused = document.activeElement?.closest?.('summary')?.parentElement?.dataset.component;
   const expanded = new Set(containers.flatMap(container =>
@@ -2049,7 +2247,11 @@ function renderDiagnostics(data) {
     upcoming_count: storage.upcoming_count, explicit_empty: storage.explicit_empty,
     ...(services.units?.['mnt-blobfuse2.mount'] ? { mount_service: unitHealth('mnt-blobfuse2.mount') } : {}),
     observed_at: storage.observed_at, age_seconds: storage.age_seconds, stale: storage.stale
-  }) + (auth.mode === 'not_applicable' && auth.severity === 'ok' && !auth.stale ?
+  }) + (interstitials ? section('interstitials', 'Interstitial storage', interstitials, {
+    mount_point: interstitials.mount_point, mount: interstitials.mount, 'MP4 files': interstitials.available_count,
+    read_bytes: interstitials.read_bytes, remote_roundtrip_verified: interstitials.remote_roundtrip_verified,
+    observed_at: interstitials.observed_at, age_seconds: interstitials.age_seconds, stale: interstitials.stale
+  }) : '') + (auth.mode === 'not_applicable' && auth.severity === 'ok' && !auth.stale ?
     '' : section('auth', 'Blob access expiry', auth));
   document.getElementById('diagnostics-freshness').textContent = `Snapshot: ${fmtDate(data.generated_at)}. ` +
     'Service, storage and system probes update about once a minute.';
@@ -2067,8 +2269,10 @@ async function loadDiagnostics() {
     if (!Number.isFinite(age) || age < -5000 || age > 90000) throw new Error('Diagnostics snapshot is not current');
     renderDiagnostics(data);
     currentDiagnostics = data;
+    renderLiveStopTime(data);
   } catch {
     currentDiagnostics = null;
+    renderLiveStopTime(null);
     document.getElementById('diagnostics-summary').textContent = 'Diagnostics unavailable';
     document.getElementById('diagnostics-logs-link').hidden = true;
     document.getElementById('diagnostics-freshness').textContent = 'Any displayed checks are last known, not current health.';
