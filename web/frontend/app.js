@@ -55,6 +55,8 @@ async function loadInfo() {
     // Show VM controls only in Azure mode
     if (data.mode === 'azure') {
       document.getElementById('vm-controls').style.display = '';
+    } else if (data.mode === 'local') {
+      loadRecordingStorage();
     }
   } catch {
     versionEl.textContent = 'Version unavailable';
@@ -136,6 +138,7 @@ function renderPlaybackOverview() {
   uptime.hidden = !lastStreamerSnapshot?.active || !Number.isFinite(lastStreamerSnapshot.uptimeSeconds);
   if (!uptime.hidden) uptime.textContent = `${playbackUnavailable ? 'Last known uptime' : 'Streamer uptime'} ${fmtDuration(lastStreamerSnapshot.uptimeSeconds)}`;
   document.getElementById('now-playing-label').textContent = playbackUnavailable ? 'Last known title' : 'Now playing';
+  renderRecordingStorageControls();
   renderYouTubeScheduleCheck();
 }
 
@@ -241,6 +244,7 @@ function renderStreamerStatus(data) {
     if (!playbackUnavailable) {
       lastStreamerSnapshot = data;
       playbackCheckedAt = new Date();
+      if (recordingStorage && data.storageId && data.storageId !== recordingStorage.storageId) loadRecordingStorage();
     }
     renderPlaybackOverview();
     renderOutputPreview();
@@ -880,20 +884,116 @@ document.getElementById('interstitial-form').addEventListener('submit', async (e
 
 /* ── Playlist / Videos ───────────────────────────────────────────── */
 
+let recordingStorage = null;
+let savingRecordingStorage = false;
+let loadingRecordingStorage = false;
+const recordingStorageForm = document.getElementById('recording-storage-form');
+const recordingLocalPath = document.getElementById('recording-local-path');
+const recordingBackups = document.getElementById('recording-backups');
+const recordingBlobBackup = document.getElementById('recording-blob-backup');
+const recordingStorageStatus = document.getElementById('recording-storage-status');
+
+function renderRecordingStorageControls() {
+  const stopped = !playbackUnavailable && lastStreamerSnapshot?.state === 'inactive';
+  document.getElementById('recording-storage-fields').disabled = !recordingStorage || !stopped || savingRecordingStorage;
+  const local = recordingStorageForm.elements.source.value === 'local';
+  recordingLocalPath.disabled = !local;
+  recordingLocalPath.required = local;
+  recordingBlobBackup.disabled = !local;
+  document.getElementById('recording-blob-backup-option').hidden = !local;
+}
+
+function setRecordingStorage(data) {
+  recordingStorage = data;
+  recordingStorageForm.elements.source.value = data.source;
+  recordingLocalPath.value = data.localDirectory;
+  recordingBackups.value = (data.localBackups || []).join('\n');
+  recordingBlobBackup.checked = data.blobBackup === true;
+  const active = document.getElementById('recording-storage-active');
+  const label = `${data.onBackup ? 'Backup: ' : ''}${(data.activeSource || data.source) === 'local'
+    ? 'Local directory' : 'Azure Blob'} · ${data.directory}`;
+  if (active.textContent !== label) active.textContent = label;
+  document.getElementById('recording-storage-settings').hidden = false;
+  renderRecordingStorageControls();
+}
+
+async function loadRecordingStorage() {
+  if (loadingRecordingStorage || savingRecordingStorage) return;
+  loadingRecordingStorage = true;
+  try {
+    const previous = recordingStorage?.storageId;
+    setRecordingStorage(await api('/api/recording-storage'));
+    if (previous && previous !== recordingStorage.storageId) await reloadRecordingPlaylist();
+  } catch {
+    document.getElementById('recording-storage-active').textContent = 'Recording source settings unavailable.';
+    document.getElementById('recording-storage-settings').hidden = false;
+    renderRecordingStorageControls();
+  } finally {
+    loadingRecordingStorage = false;
+  }
+}
+
+function reloadRecordingPlaylist() {
+  playlistStorageId = undefined;
+  videoData = [];
+  renderVideoList();
+  document.getElementById('save-playlist').disabled = true;
+  return loadVideos();
+}
+
+recordingStorageForm.addEventListener('change', renderRecordingStorageControls);
+recordingStorageForm.addEventListener('submit', async event => {
+  event.preventDefault();
+  if (!recordingStorage || savingRecordingStorage || lastStreamerSnapshot?.state !== 'inactive' || playbackUnavailable) return;
+  const source = recordingStorageForm.elements.source.value;
+  const localDirectory = recordingLocalPath.value.trim();
+  const localBackups = recordingBackups.value.split('\n').map(line => line.trim()).filter(Boolean);
+  if (localBackups.length > 3) {
+    recordingBackups.setCustomValidity('Enter no more than three backup paths.');
+    recordingBackups.reportValidity();
+    return;
+  }
+  const blobBackup = source === 'local' && recordingBlobBackup.checked;
+  savingRecordingStorage = true;
+  renderRecordingStorageControls();
+  showStatus(recordingStorageStatus, 'Checking recording storage…', null, true);
+  try {
+    setRecordingStorage(await api('/api/recording-storage', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ source, localDirectory, localBackups, blobBackup, storageId: recordingStorage.storageId })
+    }));
+    showStatus(recordingStorageStatus, 'Recording source saved. Use Start streamer when ready.', true, true);
+    await Promise.all([reloadRecordingPlaylist(), refreshStreamerStatus(), loadDiagnostics()]);
+  } catch (error) {
+    showStatus(recordingStorageStatus, error.message, false, true);
+    recordingStorageStatus.focus();
+  } finally {
+    savingRecordingStorage = false;
+    renderRecordingStorageControls();
+  }
+});
+recordingBackups.addEventListener('input', () => recordingBackups.setCustomValidity(''));
+
 let videoData = [];
 let sortableInstance = null;
+let playlistStorageId;
+let videoLoadRevision = 0;
 
 async function loadVideos() {
-  const list = document.getElementById('video-list');
+  const revision = ++videoLoadRevision;
   const loading = document.getElementById('video-list-loading');
   try {
     const data = await api('/api/videos');
+    if (revision !== videoLoadRevision) return;
     videoData = data.videos;
+    playlistStorageId = data.storageId;
     loading.style.display = 'none';
     renderVideoList();
     document.getElementById('save-playlist').disabled = false;
   } catch {
+    if (revision !== videoLoadRevision) return;
     loading.textContent = 'Error loading videos.';
+    loading.style.display = '';
   }
 }
 
@@ -1069,14 +1169,17 @@ function renderVideoList(filter) {
 }
 
 async function savePlaylist() {
-  const body = { videos: videoData, applyToLive: false };
+  const storageId = playlistStorageId;
+  const body = { videos: videoData, applyToLive: false, storageId };
   const result = await api('/api/videos', {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body)
   });
-  if (Array.isArray(result.videos)) videoData = result.videos;
-  renderVideoList(document.getElementById('playlist-search').value);
+  if (storageId === playlistStorageId) {
+    if (Array.isArray(result.videos)) videoData = result.videos;
+    renderVideoList(document.getElementById('playlist-search').value);
+  }
   await refreshStreamerStatus();
   return result;
 }
@@ -1861,14 +1964,15 @@ uploadArea.addEventListener('drop', (e) => {
 uploadInput.addEventListener('change', () => { handleFiles(uploadInput.files); uploadInput.value = ''; });
 
 async function handleFiles(files) {
+  const storageId = playlistStorageId;
   for (const file of files) {
-    await uploadFile(file);
+    await uploadFile(file, storageId);
   }
   loadVideos();
   loadStorage();
 }
 
-async function uploadFile(file) {
+async function uploadFile(file, storageId) {
   const item = document.createElement('div');
   item.className = 'upload-item';
   item.innerHTML = `
@@ -1886,6 +1990,7 @@ async function uploadFile(file) {
       const xhr = new XMLHttpRequest();
       xhr.open('POST', '/api/videos/upload');
       xhr.setRequestHeader('X-Filename', encodeURIComponent(file.name));
+      if (storageId) xhr.setRequestHeader('X-Recording-Library', storageId);
       xhr.upload.onprogress = (e) => {
         if (e.lengthComputable) {
           const p = Math.round((e.loaded / e.total) * 100);
@@ -2195,7 +2300,7 @@ function diagnosticSection(id, label, component, expanded, fields = component, c
 
 function renderDiagnostics(data) {
   if (data.schema_version !== 1 || !data.components || !data.next_action) throw new Error('Unsupported diagnostics');
-  const { playback, encoder, services, scheduling, resources, storage, interstitials, auth } = data.components;
+  const { playback, encoder, services, scheduling, resources, storage, storage_failover: failover, interstitials, auth } = data.components;
   const containers = ['health-grid', 'system-stats', 'storage-stats'].map(id => document.getElementById(id));
   const focused = document.activeElement?.closest?.('summary')?.parentElement?.dataset.component;
   const expanded = new Set(containers.flatMap(container =>
@@ -2247,7 +2352,9 @@ function renderDiagnostics(data) {
     upcoming_count: storage.upcoming_count, explicit_empty: storage.explicit_empty,
     ...(services.units?.['mnt-blobfuse2.mount'] ? { mount_service: unitHealth('mnt-blobfuse2.mount') } : {}),
     observed_at: storage.observed_at, age_seconds: storage.age_seconds, stale: storage.stale
-  }) + (interstitials ? section('interstitials', 'Interstitial storage', interstitials, {
+  }) + (failover ? section('storage_failover', 'Recording failover', failover, {
+    active_source: failover.active_source, primary_source: failover.primary_source, failed_over_at: failover.failed_over_at
+  }) : '') + (interstitials ? section('interstitials', 'Interstitial storage', interstitials, {
     mount_point: interstitials.mount_point, mount: interstitials.mount, 'MP4 files': interstitials.available_count,
     read_bytes: interstitials.read_bytes, remote_roundtrip_verified: interstitials.remote_roundtrip_verified,
     observed_at: interstitials.observed_at, age_seconds: interstitials.age_seconds, stale: interstitials.stale

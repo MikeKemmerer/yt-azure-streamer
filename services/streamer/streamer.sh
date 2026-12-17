@@ -42,6 +42,22 @@ if [[ ! -f "$CONTROL_HELPER" ]]; then
   install -m 755 "/opt/yt/services/streamer/streamer-control.py" "$CONTROL_HELPER"
 fi
 CONTROL_COMMAND=(python3 "$CONTROL_HELPER")
+RECORDING_BACKUPS=0
+load_recording_storage() {
+  local selection
+  local -a RECORDING_PATHS
+  selection=$(timeout --kill-after=2s 25s "${CONTROL_COMMAND[@]}" storage-current --video-dir "$VIDEO_DIR" "$@") || return 1
+  mapfile -t RECORDING_PATHS <<< "$selection"
+  VIDEO_DIR="${RECORDING_PATHS[0]}"
+  PLAYLIST="${RECORDING_PATHS[1]}/playlist.txt"
+  STATE_FILE="${RECORDING_PATHS[1]}/playlist-state.json"
+  RECORDING_BACKUPS="${RECORDING_PATHS[2]}"
+  PLAYLIST_CONFIG="${RECORDING_PATHS[1]}/playlist-config.json"
+}
+if [[ "$MODE" == local ]]; then
+  load_recording_storage || exit 1
+fi
+PLAYLIST_CONFIG="$(dirname "$PLAYLIST")/playlist-config.json"
 CONTROL_REQUEST="/run/streamer-control-request.json"
 ON_AIR_SIGNAL="/run/streamer-onair.json"
 QUEUE_HOLD="/run/streamer-queue-hold"
@@ -326,64 +342,47 @@ if [[ ! -f "$WM_FONT_SANS" ]]; then
 fi
 
 # --- Generate playlist ---
-bash /usr/local/bin/generate-playlist.sh $SHUFFLE_FLAG "$VIDEO_DIR" "$PLAYLIST"
-
-# Parse playlist into an array of file paths
-# Parse playlist into an array of file paths (unescape ffmpeg's '\'' quoting)
-mapfile -t VIDEOS < <(grep "^file " "$PLAYLIST" | sed "s/^file '//;s/'$//" | sed "s/'\\\\''/'/g")
-NUM_VIDEOS=${#VIDEOS[@]}
-
-if [[ $NUM_VIDEOS -eq 0 ]]; then
-  echo "ERROR: No videos in playlist"
-  exit 1
-fi
-echo "Playlist: $NUM_VIDEOS videos"
-
-# --- Read bookmark ---
-START_INDEX=0
-if [[ -f "$STATE_FILE" ]]; then
-  SAVED_INDEX=$(python3 -c "
+prepare_library() {
+  local saved_index saved_file index
+  local -a bookmark
+  bash /usr/local/bin/generate-playlist.sh $SHUFFLE_FLAG "$VIDEO_DIR" "$PLAYLIST" "$PLAYLIST_CONFIG" || return 1
+  # Unescape ffmpeg concat quoting so bookmarks match the actual paths.
+  mapfile -t VIDEOS < <(grep "^file " "$PLAYLIST" | sed "s/^file '//;s/'$//" | sed "s/'\\\\''/'/g")
+  NUM_VIDEOS=${#VIDEOS[@]}
+  if [[ $NUM_VIDEOS -eq 0 ]]; then
+    echo "ERROR: No videos in playlist"
+    return 1
+  fi
+  echo "Playlist: $NUM_VIDEOS videos"
+  START_INDEX=0
+  if [[ -f "$STATE_FILE" ]]; then
+    mapfile -t bookmark < <(python3 -c '
 import json, sys
-try:
-  s = json.load(open('$STATE_FILE'))
-  print(s.get('index', 0))
-except: print(0)
-" 2>/dev/null || echo 0)
-  SAVED_FILE=$(python3 -c "
-import json, sys
-try:
-  s = json.load(open('$STATE_FILE'))
-  print(s.get('file', ''))
-except: print('')
-" 2>/dev/null || echo "")
-
-  # Resume from the NEXT video after the bookmark (the bookmarked one was partial)
-  RESUME_INDEX=$(( (SAVED_INDEX + 1) % NUM_VIDEOS ))
-
-  # Validate: if the saved file still exists at that index, use it;
-  # otherwise search for it; otherwise start from 0
-  if [[ -n "$SAVED_FILE" ]]; then
-    if [[ "$SAVED_INDEX" -lt "$NUM_VIDEOS" && "${VIDEOS[$SAVED_INDEX]}" == "$SAVED_FILE" ]]; then
-      START_INDEX=$RESUME_INDEX
-      echo "Resuming after bookmark: index $SAVED_INDEX ($SAVED_FILE) → starting at $START_INDEX"
-    else
-      # File may have moved position — search for it
-      FOUND=false
-      for i in "${!VIDEOS[@]}"; do
-        if [[ "${VIDEOS[$i]}" == "$SAVED_FILE" ]]; then
-          START_INDEX=$(( (i + 1) % NUM_VIDEOS ))
-          echo "Bookmark file found at new index $i → starting at $START_INDEX"
-          FOUND=true
+with open(sys.argv[1]) as f:
+    state = json.load(f)
+    index = state.get("index")
+    print(index if type(index) is int and index >= 0 else 0)
+    print(state.get("file", ""))
+' "$STATE_FILE" 2>/dev/null)
+    saved_index=${bookmark[0]:-0}
+    saved_file=${bookmark[1]:-}
+    if [[ -n "$saved_file" ]]; then
+      if [[ "$saved_index" -lt "$NUM_VIDEOS" && "${VIDEOS[$saved_index]}" == "$saved_file" ]]; then
+        START_INDEX=$(( (saved_index + 1) % NUM_VIDEOS ))
+        echo "Resuming after bookmark: starting at $START_INDEX"
+        return 0
+      fi
+      for index in "${!VIDEOS[@]}"; do
+        if [[ "${VIDEOS[$index]}" == "$saved_file" ]]; then
+          START_INDEX=$(( (index + 1) % NUM_VIDEOS ))
+          echo "Resuming after bookmark: starting at $START_INDEX"
           break
         fi
       done
-      if [[ "$FOUND" == false ]]; then
-        echo "Bookmarked file no longer in playlist — starting from index 0"
-        START_INDEX=0
-      fi
     fi
   fi
-fi
+}
+prepare_library || exit 1
 
 # --- Build ffmpeg scale filter ---
 # Downscale videos above max resolution; never upscale.
@@ -414,13 +413,13 @@ prepare_recording() {
   CUSTOM_TITLE=$(python3 -c "
 import json, sys
 try:
-    cfg = json.load(open('/etc/yt/playlist-config.json'))
+    cfg = json.load(open(sys.argv[2]))
     for v in cfg.get('videos', []):
         if v.get('file') == sys.argv[1] and v.get('title'):
             print(v['title'])
             break
 except: pass
-" "$BASENAME" 2>/dev/null || true)
+" "$BASENAME" "$PLAYLIST_CONFIG" 2>/dev/null || true)
   if [[ -n "$CUSTOM_TITLE" ]]; then
     TITLE="$CUSTOM_TITLE"
   fi
@@ -500,13 +499,13 @@ except: pass
   NEXT_CUSTOM=$(python3 -c "
 import json, sys
 try:
-    cfg = json.load(open('/etc/yt/playlist-config.json'))
+    cfg = json.load(open(sys.argv[2]))
     for v in cfg.get('videos', []):
         if v.get('file') == sys.argv[1] and v.get('title'):
             print(v['title'])
             break
 except: pass
-" "$NEXT_BASENAME" 2>/dev/null || true)
+" "$NEXT_BASENAME" "$PLAYLIST_CONFIG" 2>/dev/null || true)
   if [[ -n "$NEXT_CUSTOM" ]]; then
     NEXT_DISPLAY="$NEXT_CUSTOM"
   fi
@@ -927,9 +926,27 @@ publish_preview() {
   fi
 }
 
+init_library_queue() {
+  mapfile -t CONTROL_PLAYBACK < <(playback_control init --index "$START_INDEX" --owner "$$" --video-dir "$VIDEO_DIR")
+  [[ ${#CONTROL_PLAYBACK[@]} -eq 3 ]]
+}
+
+switch_recording_library() {
+  local previous="$VIDEO_DIR"
+  [[ ${RECORDING_BACKUPS:-0} -gt 0 && ! -f "$MANUAL_STOP" && ! -f "$QUEUE_HOLD" &&
+     ! -f "$STOP_SIGNAL" && ! -f "$RESTART_SIGNAL" ]] || return 1
+  load_recording_storage "$@" || return 1
+  [[ "$VIDEO_DIR" != "$previous" ]] || return 1
+  discard_lookahead
+  if [[ -n "$PREFETCH_PID" ]]; then kill -TERM "$PREFETCH_PID" 2>/dev/null || true; PREFETCH_PID=""; fi
+  if ! prepare_library || ! init_library_queue; then
+    echo "ERROR: Could not initialize playback on the backup recording library"
+    exit 1
+  fi
+}
+
 # --- Stream loop ---
-mapfile -t CONTROL_PLAYBACK < <(playback_control init --index "$START_INDEX" --owner "$$" --video-dir "$VIDEO_DIR")
-if [[ ${#CONTROL_PLAYBACK[@]} -ne 3 ]]; then
+if ! init_library_queue; then
   echo "ERROR: Could not initialize playback controls"
   exit 1
 fi
@@ -1007,6 +1024,8 @@ os.replace(temporary, '$NOW_FILE')
     mv -f -- "$TRANSPORT_DIR/active.tmp" "$TRANSPORT_DIR/active.pid" || exit 1
   fi
   SKIPPED=false
+  STORAGE_LOST=false
+  STORAGE_CHECK_AT=$((SECONDS + 5))
   PREFETCH_AT=0
   STAGE_AT=0
   if [[ "${CONTINUOUS_RTMP:-0}" == 1 && "${DURATION%.*}" -gt 0 ]]; then
@@ -1027,6 +1046,16 @@ os.replace(temporary, '$NOW_FILE')
       # Short clips can finish encoding while the publisher still has seconds left to send.
       if [[ "${CONTINUOUS_RTMP:-0}" != 1 || $FFMPEG_STATUS -ne 0 || $SECONDS -ge $DRAIN_UNTIL ]] \
           || transport_drained "$FFMPEG_PID"; then break; fi
+    fi
+    if [[ -z "$FFMPEG_STATUS" && ${RECORDING_BACKUPS:-0} -gt 0 && $SECONDS -ge $STORAGE_CHECK_AT &&
+          "${CURRENT_INTERSTITIAL:-false}" == false ]]; then
+      STORAGE_CHECK_AT=$((SECONDS + 5))
+      if timeout --kill-after=1s 6s "${CONTROL_COMMAND[@]}" storage-check 2>/dev/null; then
+        :
+      elif [[ $? -eq 2 ]] && kill -TERM "$FFMPEG_PID" 2>/dev/null; then
+        STORAGE_LOST=true
+        break
+      fi
     fi
     if [[ "${CONTINUOUS_RTMP:-0}" == 1 ]]; then
       if ! transport_alive; then
@@ -1073,6 +1102,7 @@ os.replace(temporary, '$NOW_FILE')
     wait "$FFMPEG_PID"
     FFMPEG_STATUS=$?
   fi
+  if [[ "${STORAGE_LOST:-false}" == true && $FFMPEG_STATUS -eq 0 ]]; then FFMPEG_STATUS=1; fi
   FINISHED_ENCODER_PID="$FFMPEG_PID"
   FFMPEG_PID=""
   set -e
@@ -1107,6 +1137,7 @@ os.replace(temporary, '$NOW_FILE')
     echo "  WARNING: Interstitial failed; resuming the recording queue"
   elif [[ $FFMPEG_STATUS -ne 0 ]]; then
     if [[ ! -f "$STOP_SIGNAL" && ! -f "$RESTART_SIGNAL" ]]; then
+      if [[ ${RECORDING_BACKUPS:-0} -gt 0 ]] && switch_recording_library --failed-file "$VIDEO"; then continue; fi
       echo "  ERROR: ffmpeg exited with status $FFMPEG_STATUS — retrying the same video in 10 seconds"
       if [[ "${CONTROL_ENABLED:-false}" == true ]]; then
         playback_control encoder-failed --exit-status "$FFMPEG_STATUS" || true
@@ -1164,6 +1195,7 @@ os.replace(temporary, '$STATE_FILE')
     exit 0
   fi
   if [[ ${#CONTROL_PLAYBACK[@]} -ne 3 && ${#CONTROL_PLAYBACK[@]} -ne 6 ]]; then
+    if [[ ${RECORDING_BACKUPS:-0} -gt 0 ]] && switch_recording_library; then continue; fi
     echo "ERROR: Could not select the next video"
     exit 1
   fi

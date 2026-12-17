@@ -9,7 +9,7 @@ set -euo pipefail
 # With --shuffle, the playlist is randomized instead.  The random order is
 # written to disk and preserved until the playlist is regenerated.
 #
-# Usage: generate-playlist.sh [--shuffle] [VIDEO_DIR] [PLAYLIST_FILE]
+# Usage: generate-playlist.sh [--shuffle] [VIDEO_DIR] [PLAYLIST_FILE] [PLAYLIST_CONFIG]
 
 SHUFFLE=false
 if [[ "${1:-}" == "--shuffle" ]]; then
@@ -19,7 +19,7 @@ fi
 
 VIDEO_DIR="${1:-/mnt/blobfuse2}"
 PLAYLIST_FILE="${2:-/etc/yt/playlist.txt}"
-PLAYLIST_CONFIG="/etc/yt/playlist-config.json"
+PLAYLIST_CONFIG="${3:-/etc/yt/playlist-config.json}"
 
 echo "Scanning $VIDEO_DIR for video files..."
 
@@ -31,16 +31,17 @@ if [[ -f "$PLAYLIST_CONFIG" ]] && command -v python3 &>/dev/null; then
   mapfile -t config_files < <(python3 -c "
 import json, sys, os
 try:
-  cfg = json.load(open('$PLAYLIST_CONFIG'))
+  cfg = json.load(open(sys.argv[1]))
   for v in cfg.get('videos', []):
-    if v.get('enabled', True):
-      fp = os.path.join('$VIDEO_DIR', v['file'])
-      if os.path.isfile(fp):
+    name = v.get('file')
+    if v.get('enabled', True) and isinstance(name, str) and name == os.path.basename(name):
+      fp = os.path.join(sys.argv[2], name)
+      if not os.path.islink(fp) and os.path.isfile(fp):
         print(fp)
 except Exception as e:
   print(f'ERROR: {e}', file=sys.stderr)
   sys.exit(1)
-" 2>/dev/null)
+" "$PLAYLIST_CONFIG" "$VIDEO_DIR" 2>/dev/null)
 
   if [[ ${#config_files[@]} -gt 0 ]]; then
     echo "Using playlist-config.json (${#config_files[@]} enabled videos)"

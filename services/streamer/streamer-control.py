@@ -4,6 +4,7 @@
 import argparse
 import copy
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -24,6 +25,11 @@ PROFILES = ("landscape", "portrait")
 RECORDING_EXTENSIONS = (".mp4", ".mkv", ".mov", ".avi", ".ts", ".flv")
 PREFETCH_MAX_BYTES = 128 * 1024 * 1024
 PREFETCH_MAX_AGE = 150
+STORAGE_CONFIG = "recording-storage.json"
+STORAGE_OUTAGE = "streamer-storage-unavailable.json"
+MAX_LOCAL_BACKUPS = 3
+LOCAL_MEDIA_ROOTS = (Path("/mnt"), Path("/media"), Path("/srv"))
+LOCAL_FILESYSTEMS = {"ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "exfat", "vfat", "ntfs3", "fuseblk"}
 
 
 def interstitial_library(directory, require_mount=False):
@@ -98,6 +104,218 @@ def read_json(path, default=None):
             return json.load(source)
     except (OSError, ValueError):
         return default
+
+
+def valid_library(item):
+    return (isinstance(item, dict) and re.fullmatch(r"legacy|[0-9a-f]{64}", str(item.get("id")))
+            and item.get("source") in ("local", "blob")
+            and all(isinstance(item.get(key), str) and item[key].startswith("/") for key in ("directory", "mount"))
+            and all(isinstance(item.get(key), str) for key in ("fsType", "mountSource")))
+
+
+def recording_storage(etc):
+    try:
+        with (etc / STORAGE_CONFIG).open() as source:
+            config = json.load(source)
+    except FileNotFoundError:
+        return None
+    if (not valid_library(config) or config.get("version") != 1
+            or not all(isinstance(config.get(key), str) and config[key].startswith("/")
+                       for key in ("localDirectory", "blobDirectory", "legacyDirectory"))):
+        raise ValueError("Recording storage settings are invalid")
+    if "backups" in config:
+        backups = config["backups"]
+        if (not valid_library(config.get("primary")) or not isinstance(backups, list)
+                or len(backups) > MAX_LOCAL_BACKUPS + 1 or not all(valid_library(item) for item in backups)
+                or config["id"] not in {item["id"] for item in (config["primary"], *backups)}):
+            raise ValueError("Recording backup settings are invalid")
+    return config
+
+
+def library_state_dir(etc, config):
+    return etc if not config or config["id"] == "legacy" else etc / "recording-libraries" / config["id"]
+
+
+def media_mount(directory):
+    mounts = []
+    for line in Path("/proc/self/mountinfo").read_text().splitlines():
+        left, _, right = line.partition(" - ")
+        point = re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), left.split()[4])
+        if directory.is_relative_to(point):
+            fs_type, source, *_ = right.split()
+            mounts.append((point, fs_type, source))
+    return max(reversed(mounts), key=lambda mount: len(mount[0]))
+
+
+def is_blob_mount(fs_type, source):
+    return fs_type.startswith("fuse") and (source == "blobfuse2" or fs_type == "fuse.blobfuse2")
+
+
+def storage_paths(etc):
+    config = recording_storage(etc)
+    if config:
+        return config
+    local = {}
+    try:
+        for line in (etc / "local.conf").read_text().splitlines():
+            key, separator, value = line.partition("=")
+            if separator:
+                local[key] = value
+    except FileNotFoundError:
+        pass
+    legacy = Path(local.get("VIDEO_DIR") or "/mnt/videos").resolve()
+    mounted_blob = legacy in (Path("/mnt/yt-blob"), Path("/mnt/blobfuse2"))
+    if not mounted_blob and legacy.exists():
+        point, fs_type, mount_source = media_mount(legacy)
+        mounted_blob = point != "/" and is_blob_mount(fs_type, mount_source)
+    blob = Path(local.get("BLOB_VIDEO_DIR") or (legacy if mounted_blob else "/mnt/yt-blob")).resolve()
+    source = "blob" if legacy == blob else "local"
+    return {"version": 1, "id": "legacy", "source": source, "directory": str(legacy),
+            "legacyDirectory": str(legacy), "localDirectory": str(legacy) if source == "local" else "/mnt/videos",
+            "blobDirectory": str(blob)}
+
+
+def checked_media_directory(config):
+    directory = Path(config["directory"])
+    if not directory.is_dir() or directory.resolve() != directory:
+        raise ValueError("Recording directory is unavailable or has changed; check the mount")
+    mount, fs_type, source = media_mount(directory)
+    if (mount != config["mount"] or fs_type != config["fsType"]
+            or os.path.realpath(source) != os.path.realpath(config["mountSource"])):
+        raise ValueError("Recording mount is unavailable or has changed; check the drive")
+    return directory
+
+
+def library_descriptor(previous, source, local_directory=None):
+    if source == "local":
+        if (not local_directory or len(local_directory) > 1024 or not local_directory.startswith("/")
+                or any(ord(char) < 32 for char in local_directory)):
+            raise ValueError("Enter an absolute Linux directory under /mnt, /media or /srv")
+        directory = Path(local_directory).resolve()
+        excluded = tuple(Path(p) for p in (previous["blobDirectory"], INTERSTITIAL_DIR, "/mnt/blobfuse2"))
+        if (not any(directory.is_relative_to(root) and directory != root for root in LOCAL_MEDIA_ROOTS)
+                or any(directory.is_relative_to(root) or root.is_relative_to(directory) for root in excluded)):
+            raise ValueError("Choose a dedicated local recordings directory under /mnt, /media or /srv")
+    elif source == "blob":
+        directory = Path(previous["blobDirectory"])
+    else:
+        raise ValueError("Select Local directory or Azure Blob")
+    mount, fs_type, mount_source = media_mount(directory)
+    if source == "local" and fs_type not in LOCAL_FILESYSTEMS:
+        raise ValueError("Select a directory on a mounted local disk")
+    if source == "blob" and (mount != str(directory) or not is_blob_mount(fs_type, mount_source)):
+        raise ValueError("The Azure Blob recordings mount is not available")
+    if source == "local" and mount_source.startswith("/dev/"):
+        mount_source = next((str(dev) for dev in Path("/dev/disk/by-uuid").glob("*")
+                             if str(dev.resolve()) == os.path.realpath(mount_source)), mount_source)
+    return {
+        "id": ("legacy" if str(directory) == previous["legacyDirectory"] else
+               hashlib.sha256(f"{source}\0{directory}".encode()).hexdigest()),
+        "source": source, "directory": str(directory), "mount": mount, "fsType": fs_type, "mountSource": mount_source,
+    }
+
+
+def check_library(config, *, mount_only=False, failed_file=None):
+    directory = checked_media_directory(config)
+    if mount_only:
+        return
+    with os.scandir(directory) as entries:
+        if not any(Path(item.name).suffix.lower() in RECORDING_EXTENSIONS
+                   and item.is_file(follow_symlinks=False) and item.stat(follow_symlinks=False).st_size > 0
+                   for item in entries):
+            raise ValueError("No recordings are available in that location")
+    if failed_file and Path(failed_file).parent == directory:
+        try:
+            with open(failed_file, "rb") as media:
+                media.read(1)
+        except FileNotFoundError:
+            pass  # A single deleted file is not a storage outage.
+
+
+def select_storage(etc, run, source, local_directory, expected_id, local_backups=(), blob_backup=False):
+    if (etc / "mode").read_text().strip() != "local":
+        raise ValueError("Storage switching is available on on-premises installations only")
+    with (run / "streamer-storage.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = subprocess.run(["systemctl", "show", "streamer.service", "-p", "ActiveState", "--value"],
+                               capture_output=True, text=True, timeout=4, check=True).stdout.strip()
+        if state != "inactive":
+            raise RuntimeError("Stop the streamer before changing recording storage")
+        previous = storage_paths(etc)
+        if previous["id"] != expected_id:
+            raise RuntimeError("Recording storage has changed; reload settings and try again")
+        if len(local_backups) > MAX_LOCAL_BACKUPS or (source == "blob" and blob_backup):
+            raise ValueError("Choose up to three local backups and enable Azure backup only for a local primary")
+        primary = library_descriptor(previous, source, local_directory)
+        old_backups = {(item["source"], item["directory"]): item for item in previous.get("backups", [])}
+        backups = []
+        for directory in local_backups:
+            retained = old_backups.get(("local", str(Path(directory).resolve())))
+            backups.append(retained or library_descriptor(previous, "local", directory))
+        if blob_backup:
+            retained = old_backups.get(("blob", previous["blobDirectory"]))
+            backups.append(retained or library_descriptor(previous, "blob"))
+        if len({item["directory"] for item in (primary, *backups)}) != 1 + len(backups):
+            raise ValueError("Choose different directories for the primary and each backup")
+        check_library(primary)
+        for item in (primary, *backups):
+            if item is not primary and item not in old_backups.values():
+                check_library(item)
+            library_state_dir(etc, item).mkdir(parents=True, exist_ok=True, mode=0o750)
+        config = {"version": 1, **primary, "primary": primary, "backups": backups,
+                  "legacyDirectory": previous["legacyDirectory"], "blobDirectory": previous["blobDirectory"],
+                  "localDirectory": primary["directory"] if source == "local" else previous["localDirectory"]}
+        atomic_json(etc / STORAGE_CONFIG, config, durable=True)
+        (run / STORAGE_OUTAGE).unlink(missing_ok=True)
+        return config
+
+
+def probe_library(etc, run, library_id, failed_file=None, *, mount_only=False):
+    args = [sys.executable, __file__, "storage-probe", "--etc", str(etc), "--run", str(run),
+            "--storage-id", library_id]
+    if failed_file:
+        args.append(f"--failed-file={failed_file}")
+    if mount_only:
+        args.append("--mount-only")
+    worker = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        verdict = worker.wait(timeout=4)
+        return {0: "ready", 2: "unavailable"}.get(verdict, "unknown")
+    except subprocess.TimeoutExpired:
+        worker.kill()
+        worker.poll()
+        return "unavailable"
+
+
+def recover_storage(etc, run, config, failed_file=None):
+    outage = run / STORAGE_OUTAGE
+    if "backups" not in config:
+        check_library(config, mount_only=failed_file is None)
+        return config
+    verdict = probe_library(etc, run, config["id"], failed_file)
+    if verdict == "ready":
+        outage.unlink(missing_ok=True)
+        return config
+    if verdict == "unknown":
+        raise ValueError("Recording storage could not be verified; no failover attempted")
+    sources = [config["primary"], *config["backups"]]
+    active = next(i for i, item in enumerate(sources) if item["id"] == config["id"])
+    if any((run / f"streamer-{flag}").exists()
+           for flag in ("manual-stop", "queue-hold", "stop-after-current", "restart-requested")):
+        raise ValueError("Recording storage unavailable; operator stop or restart pending")
+    for candidate in sources[active + 1:]:
+        if probe_library(etc, run, candidate["id"]) != "ready":
+            continue
+        if any((run / f"streamer-{flag}").exists()
+               for flag in ("manual-stop", "queue-hold", "stop-after-current", "restart-requested")):
+            raise ValueError("Recording storage unavailable; operator stop or restart pending")
+        active_config = {**config, **candidate, "failedDirectory": config["directory"], "failedOverAt": time.time()}
+        atomic_json(etc / STORAGE_CONFIG, active_config, durable=True)
+        outage.unlink(missing_ok=True)
+        print(f"WARNING: Recording source unavailable; using {candidate['source']} backup", file=sys.stderr)
+        return active_config
+    atomic_json(outage, {"id": config["id"], "observedAt": time.time()})
+    raise ValueError("Recording source unavailable and no later backup could be used")
 
 
 def display_title(text):
@@ -259,14 +477,16 @@ class Controller:
     def __init__(self, run="/run", etc="/etc/yt", overlays="/tmp", interstitial_dir=INTERSTITIAL_DIR):
         self.run = Path(run)
         self.etc = Path(etc)
+        self.storage = recording_storage(self.etc)
+        self.library = library_state_dir(self.etc, self.storage)
         self.overlays = Path(overlays)
         self.state_file = self.run / "streamer-control-state.json"
         self.request_file = self.run / "streamer-control-request.json"
         self.progress_file = self.run / "streamer-progress.json"
         self.prefetch_file = self.run / "streamer-prefetched-inventory.json"
         self.onair_file = self.run / "streamer-onair.json"
-        self.resume_file = self.etc / "playback-resume.json"
-        self.resume_lock = self.etc / "playback-resume.lock"
+        self.resume_file = self.library / "playback-resume.json"
+        self.resume_lock = self.library / "playback-resume.lock"
         self.resume_blocked = self.run / "streamer-resume-blocked.json"
         self.interstitial_dir = Path(interstitial_dir)
 
@@ -300,6 +520,8 @@ class Controller:
         with open(self.resume_lock, "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             state = read_json(self.state_file, {}) or {}
+            if self.storage and state.get("videoDir") != self.storage["directory"]:
+                return False
             sample = sample if sample is not None else read_json(self.progress_file, {}) or {}
             current = state.get("current", {})
             generation = current.get("generation")
@@ -361,7 +583,7 @@ class Controller:
 
     def saved(self, available=None):
         try:
-            lines = (self.etc / "playlist.txt").read_text().splitlines()
+            lines = (self.library / "playlist.txt").read_text().splitlines()
             files = [
                 line[6:-1].replace("'\\''", "'")
                 for line in lines if line.startswith("file '") and line.endswith("'")
@@ -373,6 +595,8 @@ class Controller:
             return []
 
     def available(self, state):
+        if self.storage:
+            checked_media_directory(self.storage)
         with os.scandir(state["videoDir"]) as entries:
             return {entry.name: entry.path for entry in entries
                     if Path(entry.name).suffix.lower() in RECORDING_EXTENSIONS
@@ -388,7 +612,7 @@ class Controller:
         self.overlay(state)
 
     def overlay(self, state):
-        config = read_json(self.etc / "playlist-config.json", {}) or {}
+        config = read_json(self.library / "playlist-config.json", {}) or {}
         if not isinstance(config, dict):
             config = {}
         videos = config.get("videos", [])
@@ -415,6 +639,8 @@ class Controller:
                     pass
 
     def init(self, index, owner, video_dir):
+        if self.storage and str(checked_media_directory(self.storage)) != video_dir:
+            raise ValueError("Recording library changed before playback started")
         saved = self.saved()
         if not saved:
             raise ValueError("No available saved videos")
@@ -575,6 +801,8 @@ class Controller:
 
     def next(self, completed=False, profiles=(), report=False, plan_path=None, ends_in=None):
         state = read_json(self.state_file)
+        if self.storage:
+            checked_media_directory(self.storage)
         preview = ends_in is not None
         boundary_at = time.monotonic() + ends_in if preview else None
         plan = read_json(plan_path, {}) if plan_path and not preview and state.get("nextLocked") else {}
@@ -766,12 +994,12 @@ class Controller:
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("operation", choices=("init", "command", "lock-next", "prepare", "launched", "confirm", "encoder-failed", "next", "lookahead", "prefetch", "overlay", "telemetry", "wrap", "title", "checkpoint", "complete", "offset", "interstitial-library"))
+    parser.add_argument("operation", choices=("init", "command", "lock-next", "prepare", "launched", "confirm", "encoder-failed", "next", "lookahead", "prefetch", "overlay", "telemetry", "wrap", "title", "checkpoint", "complete", "offset", "interstitial-library", "storage-info", "storage-select", "storage-current", "storage-check", "storage-probe"))
     parser.add_argument("--text", default="")
     parser.add_argument("--width", type=int, default=40)
     parser.add_argument("--lines", type=int, choices=(2, 3), default=3)
     parser.add_argument("--run", default="/run")
-    parser.add_argument("--etc", default="/etc/yt")
+    parser.add_argument("--etc", type=Path, default="/etc/yt")
     parser.add_argument("--overlays", default="/tmp")
     parser.add_argument("--index", type=int, default=0)
     parser.add_argument("--owner", type=int, default=os.getppid())
@@ -779,6 +1007,13 @@ def main():
     parser.add_argument("--exit-status", type=int)
     parser.add_argument("--telemetry-pid", type=int, default=0)
     parser.add_argument("--video-dir")
+    parser.add_argument("--storage-source", choices=("local", "blob"))
+    parser.add_argument("--storage-id")
+    parser.add_argument("--local-directory")
+    parser.add_argument("--backup-directory", action="append", default=[])
+    parser.add_argument("--blob-backup", action="store_true")
+    parser.add_argument("--failed-file")
+    parser.add_argument("--mount-only", action="store_true")
     parser.add_argument("--generation")
     parser.add_argument("--staged", action="store_true")
     parser.add_argument("--plan", type=Path)
@@ -787,6 +1022,49 @@ def main():
     parser.add_argument("--completed", action="store_true")
     parser.add_argument("--profiles", nargs="*", choices=PROFILES, default=[])
     args = parser.parse_args()
+    if args.operation.startswith("storage-"):
+        try:
+            run = Path(args.run)
+            if args.operation == "storage-select":
+                print(json.dumps(select_storage(args.etc, run, args.storage_source, args.local_directory,
+                                                args.storage_id, args.backup_directory, args.blob_backup)))
+            elif args.operation == "storage-info":
+                print(json.dumps(storage_paths(args.etc)))
+            elif args.operation == "storage-check":
+                config = recording_storage(args.etc)
+                if config and probe_library(args.etc, run, config["id"], mount_only=True) == "unavailable":
+                    raise ValueError("Recording mount is unavailable")
+            elif args.operation == "storage-probe":
+                config = recording_storage(args.etc)
+                candidate = next((item for item in (config, *config.get("backups", []))
+                                  if item["id"] == args.storage_id), None)
+                if candidate is None:
+                    raise ValueError("Recording storage selection changed")
+                with (run / f"streamer-storage-probe-{candidate['id']}.lock").open("a") as lock:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        raise ValueError("A previous recording storage probe did not finish") from None
+                    check_library(candidate, failed_file=args.failed_file, mount_only=args.mount_only)
+            else:
+                with (run / "streamer-storage.lock").open("a") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    config = recording_storage(args.etc)
+                    if config:
+                        config = recover_storage(args.etc, run, config, args.failed_file)
+                    print(config["directory"] if config else args.video_dir)
+                    print(library_state_dir(args.etc, config))
+                    print(len(config.get("backups", [])) if config else 0)
+        except RuntimeError as err:
+            print(str(err), file=sys.stderr)
+            sys.exit(3)
+        except ValueError as err:
+            print(str(err), file=sys.stderr)
+            sys.exit(2)
+        except (OSError, subprocess.SubprocessError):
+            print("Could not verify recording storage or streamer status", file=sys.stderr)
+            sys.exit(2)
+        return
     if args.operation == "title":
         sys.stdout.buffer.write(display_title(args.text).encode("utf-8", errors="replace"))
         return

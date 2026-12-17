@@ -233,6 +233,33 @@
     </div>
     <div class="card" id="storage-card">
       <h2>Storage</h2>
+      <details class="section-disclosure" id="recording-storage-settings" hidden>
+        <summary id="recording-storage-heading">Recording source</summary>
+        <p id="recording-storage-active" class="hint" role="status"></p>
+        <p id="recording-storage-help" class="hint">Stop playback before switching. Each location keeps its own playlist and resume point.</p>
+        <form id="recording-storage-form" action="/api/recording-storage" method="post" aria-labelledby="recording-storage-heading">
+          <fieldset id="recording-storage-fields" aria-describedby="recording-storage-help" disabled>
+            <legend>Recording library</legend>
+            <label class="checkbox-label"><input type="radio" name="source" value="local" required> Local directory</label>
+            <label class="checkbox-label"><input type="radio" name="source" value="blob"> Azure Blob</label>
+            <label for="recording-local-path">Local directory path</label>
+            <input id="recording-local-path" name="localDirectory" type="text" maxlength="1024"
+              autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="recording-local-help">
+            <p class="hint" id="recording-local-help">Use an absolute path under /mnt, /media or /srv, such as /mnt/videos.</p>
+            <label for="recording-backups">Local backup directories</label>
+            <p class="hint" id="recording-backups-help">Optional. Enter up to three paths, one per line, in the order to try them.</p>
+            <textarea id="recording-backups" name="localBackups" rows="3" maxlength="3074" autocapitalize="none"
+              spellcheck="false" aria-describedby="recording-backups-help"></textarea>
+            <label class="checkbox-label" id="recording-blob-backup-option">
+              <input id="recording-blob-backup" name="blobBackup" type="checkbox" aria-describedby="recording-blob-backup-help">
+              Use Azure Blob last
+            </label>
+            <p class="hint" id="recording-blob-backup-help">Azure playback uses billable bandwidth. Save the primary again while stopped to switch back.</p>
+            <button type="submit">Save recording source</button>
+          </fieldset>
+          <p id="recording-storage-status" class="status" role="status" tabindex="-1"></p>
+        </form>
+      </details>
       <div id="storage-stats"><details data-component="storage" open><summary>Loading...</summary></details></div>
     </div>
   <!-- ── Stream Settings ────────────────────────────────────────── -->
@@ -391,7 +418,7 @@
     <h2>Upload videos</h2>
     <details class="management-disclosure">
     <summary>Add recordings</summary>
-    <p class="hint">Upload video files (.mp4, .mkv, .mov, .avi, .ts, .flv) to blob storage. They will appear in the playlist after upload.</p>
+    <p class="hint">Upload video files (.mp4, .mkv, .mov, .avi, .ts, .flv) to the active recording library. The destination must be writable.</p>
     <div class="upload-area" id="upload-area">
       <input type="file" id="upload-input" aria-label="Choose recordings" multiple accept=".mp4,.mkv,.mov,.avi,.ts,.flv">
       <p>Drag &amp; drop files here or click to browse</p>

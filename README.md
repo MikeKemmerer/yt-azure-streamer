@@ -259,6 +259,16 @@ To manually trigger a schedule sync from the VM:
 sudo /usr/local/bin/schedule-sync.sh
 ```
 
+### Switch recording storage (on-premises)
+
+Stop the streamer, then open **Storage > Recording source**. Select **Local directory** or **Azure Blob** and save. For local storage, enter the absolute Linux directory under `/mnt`, `/media` or `/srv` that already contains the recordings, such as `/mnt/videos`. Saving does not issue a start command or copy files.
+
+Each location keeps its saved order, titles, enabled flags, last completed recording, and one interrupted recording's resume point. Switching back restores that location's state. The original location retains the existing playlist and bookmarks; a new location starts with its own library. Temporary live queue edits are not saved across stops. Keep the drive mounted at a stable path (preferably mounted by filesystem UUID); if the selected mount disappears, playback does not silently fall back to Blob.
+
+Azure Blob uses the existing on-premises Blob mount. If it is not the previous recordings path or `/mnt/yt-blob`, set `BLOB_VIDEO_DIR` in `/etc/yt/local.conf` before configuring the selector. On a customized host, remove any **required** Blob mount dependency from `streamer.service` before relying on local playback when Azure is unavailable. The standard on-premises unit has no such dependency. Interstitials remain a separate library.
+
+For automatic failover, list up to three mounted local backup directories in priority order, then optionally enable **Use Azure Blob last**. Validate new backup paths while they are mounted. A missing mount or a storage I/O failure can move playback forward through that list; an ordinary encoder failure, a manual stop, and an explicitly emptied queue do not switch storage. Each backup uses its own playlist and resume point. Continuous RTMP keeps the publisher connected during a successful storage handoff when it is still healthy, but a mid-clip failure may interrupt the audio or briefly show the fallback card. Failover never automatically returns to a higher-priority source. To return to the primary, stop the streamer and save the primary setting again. Normal playback from Azure can incur bandwidth charges.
+
 ### Interstitials between recordings
 
 In **Stream settings > Interstitials**, add clips from the interstitials library, set their playback order with **Move up** / **Move down**, and enable the rotation. The default target is 60 minutes (1–1440 minutes configurable); the feature is off until enabled. A new streamer run starts a fresh interval with the first recording. After an interstitial completes, the next interval is measured from that interstitial's start.
@@ -278,7 +288,7 @@ For an on-premises BlobFuse2 host, create `/etc/yt/blobfuse2/interstitials.yaml`
 
 When replacing a Blob-backed clip, upload both renditions under a new stem (for example, `welcome-v2`), verify them through `/mnt/interstitials`, then switch the rotation to the new stem. Overwriting an existing name can leave BlobFuse2 serving stale file metadata or cached bytes even after the upload is verified in Azure.
 
-The **Storage** card reports **Interstitial storage** separately from recordings, including mount status, the number of MP4 files listed, and whether a sample file could be read.
+The **Storage** card reports **Interstitial storage** separately from recordings, including mount status and the number of MP4 files listed. Automatic storage checks use metadata only; opening even a small sample can download an entire file through BlobFuse2.
 
 ---
 
@@ -586,8 +596,9 @@ All endpoints are served under `/api/` and require authentication.
 | `GET` | `/api/settings` | Read max_resolution and shuffle from schedule.json |
 | `PUT` | `/api/settings` | Update max_resolution and shuffle |
 | `GET` / `PUT` | `/api/interstitials` | Read or save opt-in, target minutes and ordered interstitial clip IDs; GET includes available renditions |
-| `GET` | `/api/videos` | List videos with enabled/order from playlist config |
-| `PUT` | `/api/videos` | Save playlist config; `applyToLive: false` saves only (used by the UI); legacy callers can also request live application |
+| `GET` / `POST` | `/api/recording-storage` | Read or change the on-premises recording source. Changes require an inactive streamer and the current `storageId`. |
+| `GET` | `/api/videos` | List videos with enabled/order from the active library and its `storageId` |
+| `PUT` | `/api/videos` | Save the active library's playlist, with its `storageId` when configured. `applyToLive: false` saves only; legacy callers can also request live application. |
 | `GET` | `/api/health` | Systemd unit states for all services |
 | `GET` | `/api/logs` | Journalctl output for a given service (query: `service`, `lines`) |
 | `GET` | `/api/schedule` | Read schedule with next start/stop times |

@@ -2,6 +2,7 @@
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -16,6 +17,109 @@ spec = importlib.util.spec_from_file_location(
 )
 control = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(control)
+
+
+class StorageTests(unittest.TestCase):
+    def test_backup_order_and_no_automatic_failback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            primary = {"id": "legacy", "source": "local", "directory": "/mnt/internal"}
+            usb = {"id": "a" * 64, "source": "local", "directory": "/mnt/usb"}
+            azure = {"id": "b" * 64, "source": "blob", "directory": "/mnt/yt-blob"}
+            config = {**primary, "primary": primary, "backups": [usb, azure]}
+            with patch.object(control, "probe_library", side_effect=["unavailable", "ready"]) as probe:
+                active = control.recover_storage(root, root, config)
+            self.assertEqual(active["id"], usb["id"])
+            self.assertEqual([call.args[2] for call in probe.call_args_list], [primary["id"], usb["id"]])
+            with patch.object(control, "probe_library", return_value="ready") as probe:
+                self.assertEqual(control.recover_storage(root, root, active), active)
+            probe.assert_called_once_with(root, root, usb["id"], None)
+            (root / "streamer-stop-after-current").touch()
+            with patch.object(control, "probe_library", return_value="unavailable") as probe:
+                with self.assertRaisesRegex(ValueError, "operator stop"):
+                    control.recover_storage(root, root, active)
+            probe.assert_called_once_with(root, root, usb["id"], None)
+            (root / "streamer-stop-after-current").unlink()
+            with patch.object(control, "probe_library", side_effect=["unavailable", "ready"]) as probe:
+                active = control.recover_storage(root, root, active)
+            self.assertEqual(active["id"], azure["id"])
+            self.assertEqual([call.args[2] for call in probe.call_args_list], [usb["id"], azure["id"]])
+            with patch.object(control, "probe_library", return_value="unavailable") as probe:
+                with self.assertRaisesRegex(ValueError, "no later backup"):
+                    control.recover_storage(root, root, active)
+            self.assertEqual(control.read_json(root / control.STORAGE_OUTAGE)["id"], azure["id"])
+            probe.assert_called_once_with(root, root, azure["id"], None)
+
+    def test_switching_keeps_each_directory_playlist_bookmark_and_resume(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            etc, run, overlays, blob, local = (root / name for name in ("etc", "run", "overlays", "blob", "disk"))
+            for path in (etc, run, overlays, blob, local):
+                path.mkdir()
+            (etc / "mode").write_text("local")
+            (etc / "local.conf").write_text(f"VIDEO_DIR={blob}\nBLOB_VIDEO_DIR={blob}\n")
+            for media in (blob, local):
+                (media / "same.mp4").write_bytes(b"same size")
+            actor = control.Controller(run, etc, overlays)
+
+            def seed(state_dir, media, position, title):
+                (state_dir / "playlist.txt").write_text(f"file '{media / 'same.mp4'}'\n")
+                (state_dir / "playlist-config.json").write_text(json.dumps({"videos": [{"file": "same.mp4", "title": title}]}))
+                (state_dir / "playlist-state.json").write_text(json.dumps({"file": str(media / "same.mp4")}))
+                control.atomic_json(state_dir / "playback-resume.json", {
+                    "version": 1, "file": "same.mp4", "position": position, "duration": 120,
+                    "size": 9, "videoDir": str(media), "ordinary": True,
+                })
+
+            seed(etc, blob, 42, "Blob title")
+            def mount(path):
+                return (str(blob), "fuse.blobfuse2", "blobfuse2") if path == blob else (str(local), "ext4", "/dev/sdb1")
+
+            inactive = subprocess.CompletedProcess([], 0, stdout="inactive\n")
+            with patch.object(control, "LOCAL_MEDIA_ROOTS", (root,)), patch.object(control, "media_mount", side_effect=mount), \
+                    patch.object(control.subprocess, "run", return_value=inactive):
+                self.assertEqual(actor.init(0, os.getpid(), str(blob))["current"]["offsetSeconds"], 40)
+                config = control.select_storage(etc, run, "local", str(local), "legacy")
+                local_state = control.library_state_dir(etc, config)
+                self.assertFalse((local_state / "playback-resume.json").exists(), "identical basenames cannot share checkpoints")
+                seed(local_state, local, 22, "Local title")
+                restored = control.Controller(run, etc, overlays)
+                self.assertEqual(restored.init(0, os.getpid(), str(local))["current"]["offsetSeconds"], 20)
+                self.assertEqual(restored.saved(), [str(local / "same.mp4")])
+                with patch.object(control, "media_mount", return_value=("/", "ext4", "/dev/sda1")):
+                    with self.assertRaisesRegex(ValueError, "drive"):
+                        restored.next(completed=True)
+                with self.assertRaisesRegex(RuntimeError, "changed"):
+                    control.select_storage(etc, run, "blob", None, "legacy")
+                control.select_storage(etc, run, "blob", None, config["id"])
+                restored = control.Controller(run, etc, overlays)
+                self.assertEqual(restored.init(0, os.getpid(), str(blob))["current"]["offsetSeconds"], 40)
+                self.assertEqual(restored.saved(), [str(blob / "same.mp4")])
+                self.assertEqual(control.select_storage(etc, run, "local", str(local), "legacy")["id"], config["id"])
+                self.assertIn("Local title", (local_state / "playlist-config.json").read_text())
+                self.assertIn("Blob title", (etc / "playlist-config.json").read_text())
+                self.assertEqual(json.loads((local_state / "playlist-state.json").read_text())["file"], str(local / "same.mp4"))
+                self.assertEqual(json.loads((etc / "playlist-state.json").read_text())["file"], str(blob / "same.mp4"))
+
+    def test_storage_changes_reject_live_and_missing_or_unsafe_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "mode").write_text("local")
+            for state in ("active", "activating", "deactivating", "failed", "inactive"):
+                with self.subTest(state=state), patch.object(control.subprocess, "run",
+                        return_value=subprocess.CompletedProcess([], 0, stdout=state)):
+                    error = RuntimeError if state != "inactive" else ValueError
+                    with self.assertRaises(error):
+                        control.select_storage(root, root, "local", "/etc", "legacy")
+                    self.assertFalse((root / control.STORAGE_CONFIG).exists())
+            unavailable = root / "not-mounted"
+            unavailable.mkdir()
+            with patch.object(control, "LOCAL_MEDIA_ROOTS", (root,)), \
+                    patch.object(control.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout="inactive")), \
+                    patch.object(control, "media_mount", return_value=("/", "ext4", "/dev/sda1")):
+                with self.assertRaisesRegex(ValueError, "No recordings"):
+                    control.select_storage(root, root, "local", str(unavailable), "legacy")
+            self.assertFalse((root / control.STORAGE_CONFIG).exists())
 
 
 class QueueTests(unittest.TestCase):

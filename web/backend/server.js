@@ -18,9 +18,8 @@ const { randomUUID, createHash } = require('crypto');
 const config = require('./config.json');
 
 const SCHEDULE_FILE = '/etc/yt/schedule.json';
-const PLAYLIST_CONFIG = '/etc/yt/playlist-config.json';
-const PLAYLIST_FILE = '/etc/yt/playlist.txt';
-const STATE_FILE = '/etc/yt/playlist-state.json';
+const STORAGE_CONFIG = '/etc/yt/recording-storage.json';
+const STORAGE_OUTAGE = '/run/streamer-storage-unavailable.json';
 const NOW_FILE = '/run/streamer-now.json';
 const RUNTIME_PLAYLIST_FILE = '/run/streamer-playlist.json';
 const INTERSTITIAL_CONFIG = '/etc/yt/interstitials.json';
@@ -82,6 +81,57 @@ function getVideoDir() {
   return '/mnt/blobfuse2';
 }
 
+function recordingLibrary() {
+  const configured = readMode() === 'local' && fs.existsSync(STORAGE_CONFIG);
+  const config = configured ? readJsonFile(STORAGE_CONFIG) : null;
+  const invalid = configured && (!config || !/^(?:legacy|[0-9a-f]{64})$/.test(config.id) ||
+    !['local', 'blob'].includes(config.source) ||
+    !['directory', 'mount', 'fsType', 'mountSource'].every(key => typeof config[key] === 'string'));
+  if (invalid) return { invalid: true, id: null, directory: null };
+  const id = config?.id ?? 'legacy';
+  const root = id === 'legacy' ? '/etc/yt' : path.posix.join('/etc/yt/recording-libraries', id);
+  return {
+    id, config, directory: config?.directory ?? getVideoDir(),
+    playlist: `${root}/playlist.txt`, playlistConfig: `${root}/playlist-config.json`,
+    bookmark: `${root}/playlist-state.json`
+  };
+}
+
+function requireRecordingMount(library) {
+  if (library.invalid) throw Object.assign(new Error('Recording storage settings are unavailable.'), { status: 409 });
+  if (!library.config) return;
+  const { directory, mount, fsType, mountSource } = library.config;
+  try {
+    let activeMount;
+    for (const line of fs.readFileSync('/proc/self/mountinfo', 'utf8').trim().split('\n')) {
+      const [mountInfo, filesystem] = line.split(' - ');
+      const point = mountInfo.split(' ')[4].replace(/\\([0-7]{3})/g, (_, octal) => String.fromCharCode(parseInt(octal, 8)));
+      if ((point === '/' || directory === point || directory.startsWith(`${point}/`)) &&
+          (!activeMount || point.length >= activeMount.point.length)) {
+        const [type, source] = filesystem.split(' ');
+        activeMount = { point, type, source };
+      }
+    }
+    if (activeMount?.point === mount && activeMount.type === fsType &&
+        (activeMount.source === mountSource || (mountSource.startsWith('/dev/disk/by-uuid/') &&
+         fs.realpathSync(activeMount.source) === fs.realpathSync(mountSource))) &&
+        fs.realpathSync(directory) === directory &&
+        fs.statSync(directory).isDirectory()) return;
+  } catch {}
+  throw Object.assign(new Error('Recording storage is unavailable. Check the drive or Blob mount.'), { status: 409 });
+}
+
+function requireLibraryId(library, id) {
+  if ((library.config || id !== undefined) && id !== library.id) {
+    throw Object.assign(new Error('Recording storage changed. Reload the library before making changes.'), { status: 409 });
+  }
+}
+
+function streamerControlHelper() {
+  const installed = '/usr/local/bin/streamer-control.py';
+  return fs.existsSync(installed) ? installed : path.join(__dirname, '..', '..', 'services', 'streamer', 'streamer-control.py');
+}
+
 // Returns mode-appropriate service lists.
 // healthUnits: systemd units checked for active state in /api/health.
 // logServices: units whose journal logs are exposed via /api/logs.
@@ -102,22 +152,20 @@ function getServiceConfig() {
   };
 }
 
-const VIDEO_DIR = getVideoDir();
 const VIDEO_EXTENSIONS = ['.mp4', '.mkv', '.mov', '.avi', '.ts', '.flv'];
 
 // Duration cache: filename → seconds (avoids repeated ffprobe calls)
 const durationCache = new Map();
 
 function probeDuration(filePath) {
-  const basename = path.basename(filePath);
-  if (durationCache.has(basename)) return durationCache.get(basename);
+  if (durationCache.has(filePath)) return durationCache.get(filePath);
   try {
     const out = execFileSync('ffprobe', [
       '-v', 'error', '-show_entries', 'format=duration',
       '-of', 'csv=p=0', filePath
     ], { timeout: 10000 }).toString().trim();
     const seconds = Math.round(parseFloat(out) || 0);
-    durationCache.set(basename, seconds);
+    durationCache.set(filePath, seconds);
     return seconds;
   } catch { return 0; }
 }
@@ -329,29 +377,31 @@ function selectManualOutputs(streams) {
   }
 }
 
-function listVideoFiles() {
+function listVideoFiles(library = recordingLibrary()) {
+  requireRecordingMount(library);
   try {
-    return fs.readdirSync(VIDEO_DIR)
+    return fs.readdirSync(library.directory)
       .filter(f => {
         const ext = path.extname(f).toLowerCase();
         return VIDEO_EXTENSIONS.includes(ext);
       })
       .sort();
   } catch {
+    if (library.config) throw Object.assign(new Error('Could not list the active recording library.'), { status: 503 });
     return [];
   }
 }
 
 function readPlaylistConfig() {
   try {
-    return JSON.parse(fs.readFileSync(PLAYLIST_CONFIG, 'utf8'));
+    return JSON.parse(fs.readFileSync(recordingLibrary().playlistConfig, 'utf8'));
   } catch {
     return null;
   }
 }
 
-function writePlaylistConfig(cfg) {
-  fs.writeFileSync(PLAYLIST_CONFIG, JSON.stringify(cfg, null, 2) + '\n');
+function writePlaylistConfig(cfg, library) {
+  writeAtomic(library.playlistConfig, JSON.stringify(cfg, null, 2) + '\n');
 }
 
 const VALID_RESOLUTIONS = ['144p', '240p', '360p', '480p', '720p', '1080p', '1440p', '2160p'];
@@ -360,7 +410,7 @@ function readPlaylistOrder() {
   // Parse the ffmpeg concat playlist file into an array of basenames
   // ffmpeg concat format escapes single quotes as: '\''
   try {
-    const raw = fs.readFileSync(PLAYLIST_FILE, 'utf8');
+    const raw = fs.readFileSync(recordingLibrary().playlist, 'utf8');
     return raw.split('\n')
       .filter(l => l.startsWith("file '"))
       .map(l => {
@@ -373,7 +423,7 @@ function readPlaylistOrder() {
 
 function readPlaybackState() {
   try {
-    return JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+    return JSON.parse(fs.readFileSync(recordingLibrary().bookmark, 'utf8'));
   } catch { return null; }
 }
 
@@ -473,7 +523,7 @@ function syncActivePlaylist(videos) {
   if (!currentFile) return { updated: false, pending: true, nextFile: null };
 
   const runtimePlaylist = buildRuntimePlaylist(readPlaylistOrder(), currentFile);
-  const runtimePaths = runtimePlaylist.map(file => path.join(VIDEO_DIR, file));
+  const runtimePaths = runtimePlaylist.map(file => path.join(recordingLibrary().directory, file));
   writeAtomic(RUNTIME_PLAYLIST_FILE, JSON.stringify(runtimePaths) + '\n');
 
   const currentIndex = runtimePlaylist.indexOf(currentFile);
@@ -684,6 +734,7 @@ function churchPauseScope(serviceState) {
 }
 
 function streamerSnapshot(props, probe = false) {
+  const library = recordingLibrary();
   const active = props.ActiveState === 'active';
   const control = active ? readControlState() : null;
   const now = active ? readNowPlaying() : null;
@@ -703,13 +754,15 @@ function streamerSnapshot(props, probe = false) {
   const entered = new Date(props.ActiveEnterTimestamp || '');
   const result = {
     active, state: props.ActiveState || 'unknown',
+    storageId: library.id,
     uptimeSeconds: active && !isNaN(entered) ? Math.floor((Date.now() - entered.getTime()) / 1000) : null,
     nowFile: position.nowPlaying,
     nowPlaying: control?.current.interstitial ? `Interstitial: ${control.current.interstitial}` :
       position.nowPlaying ? displayName(position.nowPlaying) : null,
-    upNext: position.upNext.map(filename => ({
+    upNext: (library.invalid ? [] : position.upNext).map(filename => ({
       file: filename, name: displayName(filename),
-      duration: probe ? probeDuration(path.join(VIDEO_DIR, filename)) : durationCache.get(filename) || 0
+      duration: probe && (library.config?.source === 'local' || (!library.config && active)) ? probeDuration(path.join(library.directory, filename)) :
+        durationCache.get(path.join(library.directory, filename)) || 0
     })),
     activeStreams: {
       landscape: fs.existsSync(ACTIVE_LANDSCAPE), portrait: fs.existsSync(ACTIVE_PORTRAIT)
@@ -864,6 +917,19 @@ function buildDiagnostics(input, now = Date.now() / 1000) {
   }
   components.storage.upcoming_count = input.control?.upcoming?.length ?? null;
   components.storage.explicit_empty = input.control?.explicitEmpty === true;
+  const { config: activeStorage, outage } = input.recordingStorage || {};
+  if (activeStorage?.backups?.length && activeStorage.primary) {
+    const unavailable = outage?.id === activeStorage.id && Number.isFinite(outage.observedAt) &&
+      now >= outage.observedAt && now - outage.observedAt <= 90;
+    const onBackup = activeStorage.id !== activeStorage.primary.id;
+    const storageState = unavailable ? 'unavailable' : onBackup ? 'backup' : 'primary';
+    const activeLabel = activeStorage.source === 'blob' ? 'Azure Blob' : 'local storage';
+    const severity = expected === 'running' ? unavailable ? 'error' : onBackup ? 'warn' : 'ok' : 'ok';
+    component('storage_failover', severity,
+      unavailable ? 'No recording source is usable' : `Recording source: ${activeLabel} (${storageState})`,
+      { state: storageState, active_source: activeStorage.source,
+        primary_source: activeStorage.primary.source, failed_over_at: iso(activeStorage.failedOverAt) });
+  }
   const required = mode === 'local' ? ['scheduler.service', 'web-backend.service', 'caddy.service',
     ...(source === 'youtube' ? ['youtube-sync.timer'] : [])] :
     ['scheduler.service', 'web-backend.service', 'caddy.service', 'schedule-sync.timer', 'mnt-blobfuse2.mount'];
@@ -948,15 +1014,23 @@ let diagnosticSnapshot = null;
 let youtubeScheduleCheckPending = false;
 function refreshDiagnosticProbes() {
   if (diagnosticProbeBusy) return;
+  const library = recordingLibrary();
+  if (library.invalid) {
+    diagnosticProbes = null;
+    return;
+  }
   diagnosticProbeBusy = true;
   const helper = fs.existsSync('/usr/local/bin/streamer-diagnostics.py') ? '/usr/local/bin/streamer-diagnostics.py' :
     path.join(__dirname, '..', '..', 'services', 'streamer', 'streamer-diagnostics.py');
-  execFile('python3', [helper, '--video-dir', VIDEO_DIR, '--mode', readMode()],
+  const args = [helper, '--video-dir', library.directory, '--mode', readMode()];
+  if (library.config) args.push('--recording-mount', library.config.mount, '--playlist-config', library.playlistConfig,
+    '--recording-source', library.config.source);
+  execFile('python3', args,
     { timeout: 11000, maxBuffer: 131072 }, (error, stdout) => {
       diagnosticProbeBusy = false;
       try {
         const value = JSON.parse(stdout);
-        diagnosticProbes = !error && Number.isFinite(value.observed_at) ? value : null;
+        diagnosticProbes = !error && Number.isFinite(value.observed_at) && library.id === recordingLibrary().id ? value : null;
       } catch { diagnosticProbes = null; }
     });
 }
@@ -965,6 +1039,7 @@ function refreshDiagnostics(callback) {
   sampleServiceStatus(props => {
     const schedule = readSchedule();
     const mode = readMode();
+    const library = recordingLibrary();
     const policy = mode === 'local' ? readJsonFile('/etc/yt/youtube-local.json') || {} : {};
     diagnosticSnapshot = buildDiagnostics({
       player: streamerSnapshot(props), youtube: youtubePreview(schedule),
@@ -975,6 +1050,7 @@ function refreshDiagnostics(callback) {
       standby: mode === 'local' && policy.calendarUrl ? readJsonFile(policy.standbyState || '/run/videokiosk2/standby.json') : null,
       flags: { manualStop: fs.existsSync('/run/streamer-manual-stop'),
         manualOverride: fs.existsSync('/run/streamer-manual-override'), queueHold: fs.existsSync(QUEUE_HOLD) },
+      recordingStorage: { config: library.config, outage: readJsonFile(STORAGE_OUTAGE) },
       probes: diagnosticProbes, mode, source: schedule.scheduleSource || 'weekly',
       interstitialMountConfigured: fs.existsSync('/etc/yt/blobfuse2/interstitials.yaml'),
       calendarRequired: !!policy.calendarUrl, resumeChurchLive: policy.resumeChurchLive,
@@ -1099,7 +1175,7 @@ const server = http.createServer(async (req, res) => {
         info.automationAccount = config.automationAccountTemplate.replace("AUTOMATION_ACCOUNT", prefix + "-automation");
         info.keyVault = prefix.toLowerCase() + '-kv';
       } else {
-        info.videoDir = getVideoDir();
+        info.videoDir = recordingLibrary().directory;
       }
       jsonResponse(res, 200, info);
       return;
@@ -1243,9 +1319,54 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if (req.url === '/api/recording-storage' && ['GET', 'POST'].includes(req.method)) {
+      if (readMode() !== 'local') return jsonResponse(res, 404, { error: 'Storage switching is on-premises only' });
+      const args = [streamerControlHelper(), req.method === 'GET' ? 'storage-info' : 'storage-select'];
+      if (req.method === 'POST') {
+        if (String(req.headers?.['content-type'] || '').split(';')[0].trim().toLowerCase() !== 'application/json') {
+          return jsonResponse(res, 415, { error: 'Recording storage changes require JSON' });
+        }
+        const request = JSON.parse(await readBody(req));
+        const backups = request?.localBackups ?? [];
+        if (!['local', 'blob'].includes(request?.source) || typeof request.storageId !== 'string' ||
+            (request.source === 'local' && (typeof request.localDirectory !== 'string' ||
+             request.localDirectory.length > 1024 || /[\u0000-\u001f]/u.test(request.localDirectory))) ||
+            !Array.isArray(backups) || backups.length > 3 ||
+            backups.some(dir => typeof dir !== 'string' || dir.length > 1024 || /[\u0000-\u001f]/u.test(dir)) ||
+            (request.blobBackup !== undefined && typeof request.blobBackup !== 'boolean')) {
+          return jsonResponse(res, 400, { error: 'Select a storage source and enter a valid local directory' });
+        }
+        args.push('--storage-source', request.source, `--storage-id=${request.storageId}`);
+        if (request.source === 'local') args.push(`--local-directory=${request.localDirectory}`);
+        for (const dir of backups) args.push(`--backup-directory=${dir}`);
+        if (request.blobBackup) args.push('--blob-backup');
+      }
+      let config;
+      try {
+        config = JSON.parse(execFileSync('python3', args, { timeout: 12000, encoding: 'utf8' }));
+      } catch (error) {
+        if (req.method === 'POST' && [2, 3].includes(error.status)) {
+          return jsonResponse(res, error.status === 3 ? 409 : 400,
+            { error: String(error.stderr || 'Could not change recording storage').trim() });
+        }
+        return jsonResponse(res, 503, { error: 'Recording storage settings are unavailable' });
+      }
+      if (req.method === 'POST') {
+        diagnosticProbes = diagnosticSnapshot = null;
+        durationCache.clear();
+        servicePropsAt = 0;
+      }
+      return jsonResponse(res, 200, { source: config.primary?.source ?? config.source, directory: config.directory,
+        activeSource: config.source, onBackup: !!config.primary && config.id !== config.primary.id,
+        localDirectory: config.localDirectory, blobDirectory: config.blobDirectory, storageId: config.id,
+        localBackups: (config.backups || []).filter(item => item.source === 'local').map(item => item.directory),
+        blobBackup: (config.backups || []).some(item => item.source === 'blob') });
+    }
+
     // ─── GET /api/videos ───────────────────────────────────────────
     if (req.method === 'GET' && req.url === '/api/videos') {
-      const allFiles = listVideoFiles();
+      const library = recordingLibrary();
+      const allFiles = listVideoFiles(library);
       const playlistCfg = readPlaylistConfig();
 
       let videos;
@@ -1262,7 +1383,7 @@ const server = http.createServer(async (req, res) => {
       } else {
         videos = allFiles.map(f => ({ file: f, enabled: true, title: '' }));
       }
-      jsonResponse(res, 200, { videos });
+      jsonResponse(res, 200, { videos, storageId: library.id, directory: library.directory });
       return;
     }
 
@@ -1273,10 +1394,12 @@ const server = http.createServer(async (req, res) => {
       try { parsed = JSON.parse(body); } catch {
         return jsonResponse(res, 400, { error: 'Invalid JSON' });
       }
-      if (!Array.isArray(parsed.videos)) {
+      if (!Array.isArray(parsed?.videos)) {
         return jsonResponse(res, 400, { error: 'videos must be an array' });
       }
-      const allFiles = new Set(listVideoFiles());
+      const library = recordingLibrary();
+      requireLibraryId(library, parsed.storageId);
+      const allFiles = new Set(listVideoFiles(library));
       let videos = parsed.videos
         .filter(v => v.file && typeof v.file === 'string' && allFiles.has(v.file))
         .map(v => ({ file: v.file, enabled: v.enabled !== false, title: v.title ? String(v.title).slice(0, 200) : '' }));
@@ -1295,11 +1418,11 @@ const server = http.createServer(async (req, res) => {
         videos = moveVideoNext(videos, playNext, referenceFile);
       }
 
-      writePlaylistConfig({ videos });
+      writePlaylistConfig({ videos }, library);
 
       // Regenerate the ffmpeg playlist immediately
       try {
-        execFileSync('/usr/local/bin/generate-playlist.sh', [VIDEO_DIR, PLAYLIST_FILE], { timeout: 15000 });
+        execFileSync('/usr/local/bin/generate-playlist.sh', [library.directory, library.playlist, library.playlistConfig], { timeout: 15000 });
       } catch {
         return jsonResponse(res, 500, { error: 'Playlist was saved but could not be regenerated' });
       }
@@ -1390,6 +1513,8 @@ const server = http.createServer(async (req, res) => {
     // ─── POST /api/streamer/start ──────────────────────────────────
     if (req.method === 'POST' && req.url === '/api/streamer/start') {
       const streams = validateOutputSelection(JSON.parse(await readBody(req) || '{}'), ['landscape', 'portrait']);
+      const library = recordingLibrary();
+      if (!library.config?.backups?.length) requireRecordingMount(library);
       selectManualOutputs(streams);
       execFile('systemctl', ['start', 'streamer.service'], { timeout: 15000 }, (err) => {
         if (err) return jsonResponse(res, 500, { error: 'Failed to start streamer' });
@@ -2015,41 +2140,61 @@ const server = http.createServer(async (req, res) => {
       if (!VIDEO_EXTENSIONS.includes(ext)) {
         return jsonResponse(res, 400, { error: `Invalid extension: ${ext}. Allowed: ${VIDEO_EXTENSIONS.join(', ')}` });
       }
-      const dest = path.join(VIDEO_DIR, filename);
+      const library = recordingLibrary();
+      requireLibraryId(library, req.headers['x-recording-library']);
+      requireRecordingMount(library);
+      const dest = path.join(library.directory, filename);
       if (fs.existsSync(dest)) {
         return jsonResponse(res, 409, { error: 'File already exists' });
       }
-      const tmpDest = dest + '.uploading';
-      const ws = fs.createWriteStream(tmpDest);
+      const tmpDest = `${dest}.${randomUUID()}.uploading`;
+      const ws = fs.createWriteStream(tmpDest, { flags: 'wx' });
       let bytes = 0;
-      req.on('data', chunk => { bytes += chunk.length; ws.write(chunk); });
-      req.on('end', () => {
-        ws.end(() => {
-          try {
-            fs.renameSync(tmpDest, dest);
-            jsonResponse(res, 200, { ok: true, file: filename, bytes });
-          } catch (e) {
-            try { fs.unlinkSync(tmpDest); } catch {}
-            jsonResponse(res, 500, { error: 'Failed to finalize upload: ' + e.message });
+      let failed = false;
+      const discard = () => { try { fs.unlinkSync(tmpDest); } catch {} };
+      req.on('data', chunk => { bytes += chunk.length; });
+      ws.once('error', () => {
+        if (failed) return;
+        failed = true;
+        req.unpipe(ws);
+        req.resume();
+        discard();
+        jsonResponse(res, 500, { error: 'Could not write to recording storage. Check that the drive is writable and has space.' });
+      });
+      ws.once('finish', () => {
+        if (failed) return;
+        try {
+          requireRecordingMount(library);
+          if (fs.existsSync(dest)) {
+            discard();
+            return jsonResponse(res, 409, { error: 'File already exists' });
           }
-        });
+          fs.renameSync(tmpDest, dest);
+          jsonResponse(res, 200, { ok: true, file: filename, bytes });
+        } catch (error) {
+          discard();
+          jsonResponse(res, error.status || 500, { error: error.status ? error.message : 'Failed to finalize upload' });
+        }
       });
-      req.on('error', () => {
+      req.once('error', () => {
+        failed = true;
+        req.unpipe(ws);
+        ws.once('close', discard);
         ws.destroy();
-        try { fs.unlinkSync(tmpDest); } catch {}
-        jsonResponse(res, 500, { error: 'Upload stream error' });
       });
+      req.pipe(ws);
       return;
     }
 
     // ─── GET /api/storage ──────────────────────────────────────────
-    // File count and total size of videos on blobfuse2 mount
+    // File count and total size of videos in the active library
     if (req.method === 'GET' && req.url === '/api/storage') {
-      const files = listVideoFiles();
+      const library = recordingLibrary();
+      const files = listVideoFiles(library);
       let totalBytes = 0;
       for (const f of files) {
         try {
-          const st = fs.statSync(path.join(VIDEO_DIR, f));
+          const st = fs.statSync(path.join(library.directory, f));
           totalBytes += st.size;
         } catch { /* skip */ }
       }

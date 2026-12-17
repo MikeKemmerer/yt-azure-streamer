@@ -177,6 +177,17 @@ function testDiagnosticsContract() {
   changed = clone(); changed.flags.manualStop = true; changed.player.active = false; changed.player.state = 'inactive';
   assert.strictEqual(buildDiagnostics(changed, now).components.playback.severity, 'ok');
   assert.strictEqual(buildDiagnostics(changed, now).next_action.action, 'wait_for_operator_release');
+  changed = clone();
+  changed.recordingStorage = {
+    config: { id: 'backup', source: 'blob', primary: { id: 'main', source: 'local' },
+      backups: [{ id: 'backup', source: 'blob' }], failedOverAt: now - 60 }
+  };
+  assert.strictEqual(buildDiagnostics(changed, now).components.storage_failover.severity, 'warn');
+  assert.strictEqual(buildDiagnostics(changed, now).components.storage_failover.active_source, 'blob');
+  changed.recordingStorage.outage = { id: 'backup', observedAt: now - 10 };
+  assert.strictEqual(buildDiagnostics(changed, now).components.storage_failover.severity, 'error');
+  changed.state.controlStatus.churchBlocked = true;
+  assert.strictEqual(buildDiagnostics(changed, now).components.storage_failover.severity, 'ok');
   assert.strictEqual(input.player.active, true, 'diagnostics must not mutate player inputs');
   const source = require('fs').readFileSync(require.resolve('../web/frontend/app.js'), 'utf8');
   const start = source.indexOf('function diagnosticValue(');
@@ -358,6 +369,7 @@ function loadBackend(dependencies) {
       return dependencies[name] || require(name);
     },
     module: { exports: {} },
+    __dirname: require('path').dirname(require.resolve('../web/backend/server')),
     process: dependencies.process || process,
     console,
     Buffer,
@@ -369,7 +381,7 @@ function loadBackend(dependencies) {
 
 async function invokeRoute(handler, method, url, body) {
   const req = new (require('events').EventEmitter)();
-  Object.assign(req, { method, url });
+  Object.assign(req, { method, url, headers: body === undefined ? {} : { 'content-type': 'application/json' } });
   const response = {};
   const pending = handler(req, {
     writeHead(status) { response.status = status; },
@@ -490,7 +502,7 @@ async function testDeploymentVersion() {
   const handler = loadBackend({
     process: { env: { PATH: '/usr/bin' } },
     os: { homedir: () => '/root', hostname: () => 'fixture' },
-    fs: { readFileSync(file) {
+    fs: { existsSync: () => false, readFileSync(file) {
       if (file === '/etc/yt/mode') return 'local';
       throw new Error('No installed configuration');
     } },
@@ -587,7 +599,9 @@ async function testLocalPlaylistSave() {
         assert.strictEqual(directory, '/mnt/sermons');
         return ['sermon.mp4'];
       },
-      writeFileSync() {}
+      existsSync: () => false,
+      writeFileSync() {},
+      renameSync() {}
     },
     child_process: {
       execFileSync(command, args) {
@@ -603,7 +617,88 @@ async function testLocalPlaylistSave() {
     videos: [{ file: 'sermon.mp4', enabled: true }]
   });
   assert.strictEqual(response.status, 200);
-  assert.deepStrictEqual(generatorArgs, ['/mnt/sermons', '/etc/yt/playlist.txt']);
+  assert.deepStrictEqual(generatorArgs, ['/mnt/sermons', '/etc/yt/playlist.txt', '/etc/yt/playlist-config.json']);
+}
+
+async function testStorageRoutesScopePlaylistToSelectedLibrary() {
+  const file = '/etc/yt/recording-storage.json';
+  const id = 'a'.repeat(64);
+  const config = { id, source: 'local', directory: '/mnt/usb/recordings', mount: '/mnt/usb', fsType: 'ext4', mountSource: '/dev/sdb1',
+    localDirectory: '/mnt/usb/recordings', blobDirectory: '/mnt/yt-blob' };
+  const files = new Map([
+    ['/etc/yt/mode', 'local'], [file, JSON.stringify(config)],
+    ['/proc/self/mountinfo', '10 1 8:1 / / rw - ext4 /dev/sda1 rw\n11 10 8:2 / /mnt/usb rw - ext4 /dev/sdb1 rw\n'],
+    ['/etc/yt/playlist-config.json', '{"videos":[{"file":"same.mp4","title":"Blob title"}]}']
+  ]);
+  const calls = [];
+  const handler = loadBackend({
+    fs: {
+      existsSync: name => files.has(name),
+      readFileSync(name) { if (!files.has(name)) throw new Error('Missing'); return files.get(name); },
+      readdirSync(name) { assert.strictEqual(name, config.directory); return ['same.mp4']; },
+      realpathSync: name => name, statSync: () => ({ isDirectory: () => true }),
+      writeFileSync(name, value) { files.set(name, value); },
+      renameSync(from, to) { files.set(to, files.get(from)); files.delete(from); }
+    },
+    child_process: {
+      execFileSync(command, args) {
+        calls.push([command, Array.from(args)]);
+        return command === 'python3' ? JSON.stringify(config) : '';
+      }
+    }
+  });
+  const get = url => invokeRoute(handler, 'GET', url);
+  const list = await get('/api/videos');
+  assert.strictEqual(list.body.storageId, id);
+  assert.strictEqual(list.body.videos[0].title, '', 'the active library must not inherit a matching Blob basename');
+  const save = storageId => invokeRoute(handler, 'PUT', '/api/videos',
+    { storageId, videos: [{ file: 'same.mp4', title: 'Local title' }], applyToLive: false });
+  assert.strictEqual((await save('legacy')).status, 409);
+  assert.strictEqual((await save(id)).status, 200);
+  assert.strictEqual((await get('/api/videos')).body.videos[0].title, 'Local title');
+  assert(files.get('/etc/yt/playlist-config.json').includes('Blob title'));
+  assert(calls.some(([command, args]) => command.endsWith('generate-playlist.sh') &&
+    args[1] === `/etc/yt/recording-libraries/${id}/playlist.txt`));
+  assert.strictEqual((await get('/api/recording-storage')).body.directory, config.directory);
+  const change = await invokeRoute(handler, 'POST', '/api/recording-storage',
+    { storageId: id, source: 'local', localDirectory: config.directory,
+      localBackups: ['/mnt/disk2/sermons', '/mnt/disk3/sermons'], blobBackup: true });
+  assert.strictEqual(change.status, 200);
+  const selectCall = calls.find(([command, args]) => command === 'python3' && args.includes('storage-select'));
+  assert.deepStrictEqual(selectCall[1].slice(-3), [
+    '--backup-directory=/mnt/disk2/sermons', '--backup-directory=/mnt/disk3/sermons', '--blob-backup'
+  ]);
+  files.set('/proc/self/mountinfo', '10 1 8:1 / / rw - ext4 /dev/sda1 rw\n');
+  assert.strictEqual((await get('/api/videos')).status, 409, 'an unplugged drive is not an empty library');
+  assert.strictEqual((await save(id)).status, 409);
+}
+
+async function testStorageBackupFormKeepsOrderAndRequiresAnExplicitSave() {
+  const source = require('fs').readFileSync(require.resolve('../web/frontend/app.js'), 'utf8');
+  const start = source.indexOf("recordingStorageForm.addEventListener('submit'");
+  const end = source.indexOf("recordingBackups.addEventListener('input'", start);
+  let submit;
+  const sent = [];
+  const backups = { value: '/mnt/usb/sermons\n\n/mnt/archive', setCustomValidity(value) { this.error = value; }, reportValidity() {} };
+  const form = { elements: { source: { value: 'local' } }, addEventListener(_, handler) { submit = handler; } };
+  require('vm').runInNewContext(source.slice(start, end), {
+    recordingStorageForm: form, recordingStorage: { storageId: 'legacy' }, savingRecordingStorage: false,
+    lastStreamerSnapshot: { state: 'inactive' }, playbackUnavailable: false,
+    recordingLocalPath: { value: '/mnt/videos' }, recordingBackups: backups, recordingBlobBackup: { checked: true },
+    recordingStorageStatus: { focus() {} }, renderRecordingStorageControls() {}, setRecordingStorage() {},
+    reloadRecordingPlaylist() {}, refreshStreamerStatus() {}, loadDiagnostics() {}, showStatus() {},
+    api(url, opts) { sent.push({ url, body: JSON.parse(opts.body) }); }
+  });
+  assert.strictEqual(sent.length, 0);
+  await submit({ preventDefault() {} });
+  assert.deepStrictEqual(sent[0], { url: '/api/recording-storage', body: {
+    source: 'local', localDirectory: '/mnt/videos', storageId: 'legacy',
+    localBackups: ['/mnt/usb/sermons', '/mnt/archive'], blobBackup: true
+  } });
+  backups.value += '\n/mnt/backup3\n/mnt/backup4';
+  await submit({ preventDefault() {} });
+  assert.strictEqual(sent.length, 1, 'too many backup paths must not be submitted');
+  assert(backups.error.includes('three'));
 }
 
 async function testYouTubeScheduleRoutes() {
@@ -1331,6 +1426,8 @@ async function testSharedEvents() {
   await testUpdateResult(new Error('Updater exited 1'), '');
   await testUpdateResult(null, 'Update complete\n');
   await testLocalPlaylistSave();
+  await testStorageRoutesScopePlaylistToSelectedLibrary();
+  await testStorageBackupFormKeepsOrderAndRequiresAnExplicitSave();
   await testYouTubeScheduleRoutes();
   await testManualYouTubeScheduleCheck();
   await testManualYouTubeScheduleButton();

@@ -65,7 +65,7 @@ def expiry_info(text, now):
         return {"severity": "unknown", "reason": "Blob SAS expiry is missing or invalid", "mode": "sas"}
 
 
-def storage_probe(root, run, directory, interstitial=False):
+def storage_probe(root, run, directory, interstitial=False, playlist_config=None):
     kind = "Interstitial" if interstitial else "Recording"
     failure = "warn" if interstitial else "error"
     extensions = {".mp4"} if interstitial else RECORDING_EXTENSIONS
@@ -76,17 +76,15 @@ def storage_probe(root, run, directory, interstitial=False):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return {"severity": "unknown", "reason": f"Previous {kind.lower()} storage probe has not finished"}
-        files = []
-        total_bytes = 0
+        files = {}
         with os.scandir(directory) as entries:
             for index, item in enumerate(entries):
                 if index >= 10000:
                     return {"severity": "unknown", "reason": "Storage listing limit reached"}
-                if (Path(item.name).suffix.lower() in extensions
-                        and item.is_file(follow_symlinks=False)):
-                    files.append(item.name)
-                    if not interstitial:
-                        total_bytes += item.stat(follow_symlinks=False).st_size
+                if Path(item.name).suffix.lower() in extensions and item.is_file(follow_symlinks=False):
+                    metadata = item.stat(follow_symlinks=False)
+                    if stat.S_ISREG(metadata.st_mode):
+                        files[item.name] = metadata.st_size
         if not files:
             if interstitial:
                 return {"severity": "ok", "reason": "Interstitial storage is accessible; no MP4 files listed",
@@ -94,23 +92,19 @@ def storage_probe(root, run, directory, interstitial=False):
             return {"severity": "error", "reason": "No recordings discovered", "available_count": 0, "total_bytes": 0}
         enabled = []
         if not interstitial:
-            config = read_json(root / "playlist-config.json", {}) or {}
+            config = read_json(playlist_config or root / "playlist-config.json", {}) or {}
             videos = config.get("videos", []) if isinstance(config, dict) else []
             videos = videos if isinstance(videos, list) else []
             enabled = [item["file"] for item in videos
                        if isinstance(item, dict) and item.get("enabled", True) and item.get("file") in files]
-        selected = enabled[0] if enabled else files[0]
-        descriptor = os.open(Path(directory) / selected, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(descriptor, "rb") as media:
-            if not stat.S_ISREG(os.fstat(media.fileno()).st_mode):
-                return {"severity": failure, "reason": f"{kind} is not a regular file"}
-            content = media.read(4096)
-            if not content:
-                return {"severity": failure, "reason": f"{kind} is empty", "available_count": len(files)}
-        result = {"severity": "ok", "reason": f"{kind} read succeeded; may be served by FUSE cache",
-                  "available_count": len(files), "read_bytes": len(content), "remote_roundtrip_verified": False}
+        selected = enabled[0] if enabled else next(iter(files))
+        # A media open can download the entire blob on a BlobFuse file-cache miss.
+        if not files[selected]:
+            return {"severity": failure, "reason": f"{kind} is empty", "available_count": len(files)}
+        result = {"severity": "ok", "reason": f"{kind} metadata available; media contents not checked",
+                  "available_count": len(files), "remote_roundtrip_verified": False}
         if not interstitial:
-            result.update(saved_enabled_count=len(enabled), total_bytes=total_bytes,
+            result.update(saved_enabled_count=len(enabled), total_bytes=sum(files.values()),
                           selection_source="saved_playlist" if enabled else "directory_scan")
         return result
 
@@ -120,12 +114,15 @@ def mounted_paths():
             for line in Path("/proc/self/mountinfo").read_text().splitlines()}
 
 
-def collect_storage(root, run, directory, interstitial=False):
+def collect_storage(root, run, directory, interstitial=False, playlist_config=None):
     kind = "Interstitial" if interstitial else "Recording"
     option = "--interstitial-worker" if interstitial else "--storage-worker"
     try:
-        worker = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), option,
-                                   "--root", str(root), "--run", str(run), "--video-dir", directory],
+        command = [sys.executable, str(Path(__file__).resolve()), option,
+                   "--root", str(root), "--run", str(run), "--video-dir", directory]
+        if playlist_config:
+            command.extend(("--playlist-config", str(playlist_config)))
+        worker = subprocess.Popen(command,
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         try:
             output, _ = worker.communicate(timeout=3)
@@ -142,7 +139,8 @@ def collect_storage(root, run, directory, interstitial=False):
     return {"severity": "unknown", "reason": f"{kind} storage probe unavailable"}
 
 
-def collect(root, run, directory, mode, interstitial_dir=INTERSTITIAL_DIR):
+def collect(root, run, directory, mode, interstitial_dir=INTERSTITIAL_DIR, *,
+            playlist_config=None, recording_mount=None, recording_source=None):
     now = time.time()
     result = {"observed_at": now}
     units = ["streamer.service", "scheduler.service", "web-backend.service", "caddy.service"]
@@ -165,6 +163,8 @@ def collect(root, run, directory, mode, interstitial_dir=INTERSTITIAL_DIR):
     config_paths = [root / "blobfuse2/onprem.yaml", root / "blobfuse2/blobfuse2.yaml",
                     root / "blobfuse2.yaml", root / "blobfuse2/config.yaml"]
     blob_config = next((p for p in config_paths if p.exists()), None)
+    if recording_source == "local":
+        blob_config = None
     result["auth"] = {"severity": "ok" if mode == "local" and not blob_config else "unknown",
                       "reason": "No Blob configuration discovered", "mode": "not_applicable" if not blob_config else "unknown"}
     if blob_config:
@@ -176,14 +176,15 @@ def collect(root, run, directory, mode, interstitial_dir=INTERSTITIAL_DIR):
         mounts = mounted_paths()
     except (OSError, IndexError):
         mounts = None
-    recording_required = mode == "azure" or blob_config is not None
+    recording_required = recording_mount is not None or mode == "azure" or blob_config is not None
     if mounts is None:
         result["storage"] = {"severity": "unknown", "reason": "Mount observation unavailable"}
     else:
-        mounted = directory in mounts
+        mounted = (recording_mount or directory) in mounts
         result["storage_mount"] = {"mounted": mounted, "required": recording_required}
         result["storage"] = ({"severity": "error", "reason": "Recording mount is absent"}
-                             if recording_required and not mounted else collect_storage(root, run, directory))
+                             if recording_required and not mounted else
+                             collect_storage(root, run, directory, playlist_config=playlist_config))
     interstitial_required = (root / "blobfuse2/interstitials.yaml").exists()
     interstitial_mounted = mounts is not None and interstitial_dir in mounts
     settings = read_json(root / "interstitials.json")
@@ -236,16 +237,20 @@ def main():
     parser.add_argument("--mode", choices=["local", "azure"], default="azure")
     parser.add_argument("--storage-worker", action="store_true")
     parser.add_argument("--interstitial-worker", action="store_true")
+    parser.add_argument("--playlist-config", type=Path)
+    parser.add_argument("--recording-mount")
+    parser.add_argument("--recording-source", choices=("local", "blob"))
     args = parser.parse_args()
     try:
         if args.storage_worker or args.interstitial_worker:
             try:
-                data = storage_probe(args.root, args.run, args.video_dir, args.interstitial_worker)
+                data = storage_probe(args.root, args.run, args.video_dir, args.interstitial_worker, args.playlist_config)
             except OSError:
-                data = ({"severity": "warn", "reason": "Interstitial listing or read failed"}
-                        if args.interstitial_worker else {"severity": "error", "reason": "Recording listing or read failed"})
+                data = ({"severity": "warn", "reason": "Interstitial listing or metadata check failed"}
+                        if args.interstitial_worker else {"severity": "error", "reason": "Recording listing or metadata check failed"})
         else:
-            data = collect(args.root, args.run, args.video_dir, args.mode)
+            data = collect(args.root, args.run, args.video_dir, args.mode, playlist_config=args.playlist_config,
+                           recording_mount=args.recording_mount, recording_source=args.recording_source)
     except Exception:
         data = {"severity": "unknown", "reason": "Diagnostic probe failed"}
     print(json.dumps(data))

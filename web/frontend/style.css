@@ -81,8 +81,14 @@ button.danger:hover:not(:disabled), button:is(.restart-btn, .btn-warning):hover:
 button:disabled, button:disabled:hover { background: var(--raised); color: var(--muted); border-color: var(--border); cursor: not-allowed; }
 .streamer-controls button, .interrupt button, .output-option { min-height: var(--s12); }
 label { display: block; margin-bottom: var(--s2); font-size: var(--text-sm); }
-input[type="checkbox"] { accent-color: var(--accent); }
+input:is([type="checkbox"], [type="radio"]) { accent-color: var(--accent); }
 .checkbox-label { display: flex; align-items: center; gap: var(--s2); }
+#recording-storage-fields { border: 0; min-inline-size: 0; margin-block: var(--s3); }
+#recording-storage-fields .checkbox-label { min-height: var(--s12); margin: 0; }
+#recording-storage-fields :is(input[type="text"], button) { min-height: var(--s12); }
+#recording-storage-fields :is(input[type="text"], textarea) { width: 100%; font: inherit; }
+#recording-backups { resize: vertical; }
+#recording-backups:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
 #interstitial-enabled { width: var(--s6); height: var(--s6); }
 #interstitial-fields { display: grid; gap: var(--s4); border: 0; min-inline-size: 0; }
 #interstitial-fields :is(label, .hint) { margin: 0; }
