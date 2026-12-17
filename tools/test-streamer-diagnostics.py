@@ -134,6 +134,22 @@ class DiagnosticsTests(unittest.TestCase):
                 self.assertEqual(result["severity"], severity)
                 self.assertTrue(result["reason"].endswith("is empty"))
 
+    def test_recursive_storage_uses_relative_playlist_ids_and_only_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "series").mkdir()
+            (root / "Sermon.mp4").write_bytes(b"root")
+            (root / "series/Sermon.mp4").write_bytes(b"nested")
+            (root / "link").symlink_to(root / "series", target_is_directory=True)
+            playlist = root / "playlist-config.json"
+            playlist.write_text('{"videos":[{"file":"series/Sermon.mp4","enabled":true}]}')
+            self.assertEqual(d.storage_probe(root, root, directory)["available_count"], 1)
+            result = d.storage_probe(root, root, directory, recursive=True)
+            self.assertEqual(result["available_count"], 2)
+            self.assertEqual(result["saved_enabled_count"], 1)
+            self.assertEqual(result["total_bytes"], 10)
+            self.assertNotIn("read_bytes", result)
+
     def test_selected_local_storage_does_not_depend_on_blob_auth(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

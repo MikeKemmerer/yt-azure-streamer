@@ -161,6 +161,11 @@ class ContinuousTests(unittest.TestCase):
                     (root / "media/B.mp4").replace(backup / "B.mp4")
                     primary = {key: config[key] for key in ("id", "source", "directory", "mount", "fsType", "mountSource")}
                     config.update(primary=primary, backups=[{**primary, "id": backup_id, "directory": str(backup)}])
+                else:
+                    nested = root / "media/Series 2026"
+                    nested.mkdir()
+                    (root / "media/B.mp4").replace(nested / "B.mp4")
+                    config["includeSubdirectories"] = True
                 (root / "etc/recording-storage.json").write_text(json.dumps(config))
             else:
                 (root / "etc/local.conf").write_text(f"VIDEO_DIR={root}/media\n")
@@ -172,7 +177,8 @@ class ContinuousTests(unittest.TestCase):
             (root / "etc/interstitials.json").write_text('{"enabled":true,"intervalMinutes":1,"clips":["Welcome"]}')
             for profile in (("portrait",) if portrait_only else ("landscape", "portrait")):
                 (root / "run" / f"streamer-active-{profile}").touch()
-            playlist = (ROOT / "scripts/generate-playlist.sh").read_text().replace("/etc/yt", str(root / "etc"))
+            playlist = ((ROOT / "scripts/generate-playlist.sh").read_text().replace("/etc/yt", str(root / "etc"))
+                        .replace("/usr/local/bin", str(root / "bin")))
             (root / "bin/generate-playlist.sh").write_text(playlist)
             land, port = listen_port(), listen_port()
             while port == land:
@@ -273,7 +279,10 @@ class ContinuousTests(unittest.TestCase):
                     if not failover:
                         wait_state(lambda s: Path(s["current"]["file"]).name == welcome
                                    and s["current"].get("onAir"))
-                    wait_state(lambda s: Path(s["current"]["file"]).name == "B.mp4" and s["current"].get("onAir"))
+                    on_air = wait_state(lambda s: Path(s["current"]["file"]).name == "B.mp4"
+                                        and s["current"].get("onAir"))
+                    if portrait_only and not failover:
+                        self.assertEqual(on_air["current"]["file"], str(nested / "B.mp4"))
                     if failover:
                         active = json.loads((root / "etc/recording-storage.json").read_text())
                         self.assertEqual(active["directory"], str(backup))

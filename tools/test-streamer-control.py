@@ -20,6 +20,50 @@ spec.loader.exec_module(control)
 
 
 class StorageTests(unittest.TestCase):
+    def test_recursive_playlist_and_resume_distinguish_equal_basenames(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            etc, run, overlays, video_dir = (root / name for name in ("etc", "run", "overlays", "media"))
+            for path in (etc, run, overlays, video_dir):
+                path.mkdir()
+            (etc / "mode").write_text("local")
+            for folder in ("2025", "2026's sermons"):
+                media = video_dir / folder / "Sermon.mp4"
+                media.parent.mkdir()
+                media.write_bytes(b"fixture")
+            (root / "outside.mp4").write_bytes(b"outside")
+            (video_dir / "link.mp4").symlink_to(root / "outside.mp4")
+            (video_dir / "alias").symlink_to(video_dir / "2025", target_is_directory=True)
+            inactive = subprocess.CompletedProcess([], 0, stdout="inactive\n")
+            with patch.object(control, "LOCAL_MEDIA_ROOTS", (root,)), \
+                    patch.object(control.subprocess, "run", return_value=inactive):
+                with self.assertRaisesRegex(ValueError, "No recordings"):
+                    control.select_storage(etc, run, "local", str(video_dir), "legacy")
+                config = control.select_storage(etc, run, "local", str(video_dir), "legacy",
+                                                include_subdirectories=True)
+            self.assertFalse(control.recursive_library({**config, "source": "blob"}))
+            actor = control.Controller(run, etc, overlays)
+            first, second = "2026's sermons/Sermon.mp4", "2025/Sermon.mp4"
+            playlist_config = actor.library / "playlist-config.json"
+            playlist = actor.library / "playlist.txt"
+            control.atomic_json(playlist_config, {"videos": [
+                {"file": "../outside.mp4"}, {"file": "alias/Sermon.mp4"},
+                {"file": first, "title": "New title"}, {"file": second, "title": "Old title"},
+            ]})
+            script = Path(__file__).resolve().parents[1] / "scripts/generate-playlist.sh"
+            subprocess.run(["bash", str(script), "--recursive", str(video_dir), str(playlist), str(playlist_config)],
+                           capture_output=True, check=True, timeout=10)
+            state = actor.init(0, os.getpid(), str(video_dir))
+            self.assertEqual(list(actor.saved()), [str(video_dir / first), str(video_dir / second)])
+            self.assertEqual(set(actor.available(state)), {first, second})
+            self.assertIn("Old title", (overlays / "streamer-upnext.txt").read_text())
+            generation = actor.prepare()
+            self.assertTrue(actor.checkpoint({"elapsed": 16, "generation": generation, "at": time.time()}))
+            self.assertEqual(control.read_json(actor.resume_file)["file"], first)
+            resumed = actor.init(1, os.getpid(), str(video_dir))
+            self.assertEqual(resumed["current"]["file"], str(video_dir / first))
+            self.assertEqual(resumed["current"]["offsetSeconds"], 14)
+
     def test_backup_order_and_no_automatic_failback(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

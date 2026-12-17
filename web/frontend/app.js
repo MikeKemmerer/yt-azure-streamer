@@ -890,6 +890,7 @@ let loadingRecordingStorage = false;
 const recordingStorageForm = document.getElementById('recording-storage-form');
 const recordingLocalPath = document.getElementById('recording-local-path');
 const recordingBackups = document.getElementById('recording-backups');
+const recordingSubdirectories = document.getElementById('recording-subdirectories');
 const recordingBlobBackup = document.getElementById('recording-blob-backup');
 const recordingStorageStatus = document.getElementById('recording-storage-status');
 
@@ -908,6 +909,7 @@ function setRecordingStorage(data) {
   recordingStorageForm.elements.source.value = data.source;
   recordingLocalPath.value = data.localDirectory;
   recordingBackups.value = (data.localBackups || []).join('\n');
+  recordingSubdirectories.checked = data.includeSubdirectories === true;
   recordingBlobBackup.checked = data.blobBackup === true;
   const active = document.getElementById('recording-storage-active');
   const label = `${data.onBackup ? 'Backup: ' : ''}${(data.activeSource || data.source) === 'local'
@@ -960,7 +962,8 @@ recordingStorageForm.addEventListener('submit', async event => {
   try {
     setRecordingStorage(await api('/api/recording-storage', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ source, localDirectory, localBackups, blobBackup, storageId: recordingStorage.storageId })
+      body: JSON.stringify({ source, localDirectory, localBackups, blobBackup,
+        includeSubdirectories: recordingSubdirectories.checked, storageId: recordingStorage.storageId })
     }));
     showStatus(recordingStorageStatus, 'Recording source saved. Use Start streamer when ready.', true, true);
     await Promise.all([reloadRecordingPlaylist(), refreshStreamerStatus(), loadDiagnostics()]);
@@ -997,16 +1000,22 @@ async function loadVideos() {
   }
 }
 
+function recordingBasename(file) {
+  return file.slice(file.lastIndexOf('/') + 1);
+}
+
 function renderVideoList(filter) {
   const list = document.getElementById('video-list');
   list.innerHTML = '';
   const query = (filter || '').toLowerCase();
-  const entries = videoData.map((video, index) => ({ video, index, title: cleanDisplayTitle(video.title || video.file) }))
+  const entries = videoData.map((video, index) => ({ video, index,
+    title: cleanDisplayTitle(video.title || recordingBasename(video.file)) }))
     .filter(({ video, title }) => !query || title.toLowerCase().includes(query) || video.file.toLowerCase().includes(query));
   entries.forEach(({ video: v, index: i, title: displayTitle }, visibleIndex) => {
     const li = document.createElement('li');
     li.dataset.idx = i;
     li.className = v.enabled ? '' : 'disabled';
+    const accessibleName = v.file.includes('/') ? `${displayTitle} (${v.file})` : displayTitle;
 
     const grip = document.createElement('span');
     grip.className = 'grip';
@@ -1016,7 +1025,7 @@ function renderVideoList(filter) {
     const cb = document.createElement('input');
     cb.type = 'checkbox';
     cb.checked = v.enabled;
-    cb.setAttribute('aria-label', `Include ${displayTitle} in the saved playlist`);
+    cb.setAttribute('aria-label', `Include ${accessibleName} in the saved playlist`);
     cb.addEventListener('change', () => {
       videoData[i].enabled = cb.checked;
       li.className = cb.checked ? '' : 'disabled';
@@ -1036,7 +1045,7 @@ function renderVideoList(filter) {
     const editBtn = document.createElement('button');
     editBtn.className = 'video-edit-btn';
     editBtn.textContent = 'Edit';
-    editBtn.setAttribute('aria-label', `Edit title for ${displayTitle}`);
+    editBtn.setAttribute('aria-label', `Edit title for ${accessibleName}`);
 
     // Hidden inline edit input
     const titleInput = document.createElement('input');
@@ -1058,7 +1067,7 @@ function renderVideoList(filter) {
     function commitEdit() {
       const newTitle = titleInput.value.trim();
       // If input matches derived filename title, store as empty (use default)
-      const derived = cleanDisplayTitle(v.file);
+      const derived = cleanDisplayTitle(recordingBasename(v.file));
       videoData[i].title = (newTitle === derived) ? '' : newTitle;
       titleSpan.textContent = cleanDisplayTitle(newTitle || derived);
       titleInput.style.display = 'none';
@@ -1109,7 +1118,7 @@ function renderVideoList(filter) {
     playNowBtn.dataset.liveFile = v.file;
     playNowBtn.disabled = playNextBtn.disabled;
     playNowBtn.addEventListener('click', () => {
-      const title = cleanDisplayTitle(v.title || v.file);
+      const title = cleanDisplayTitle(v.title || recordingBasename(v.file));
       if (confirm(`Play "${title}" now? This interrupts the current sermon, briefly reconnects the stream, and continues with the next queued sermon afterward.`)) {
         submitQueueAction('now', { file: v.file }, 'Play now');
       }
@@ -1211,7 +1220,7 @@ function cleanDisplayTitle(text) {
 function needsTitleSuggestion(v) {
   // If the user has already set a custom title, no suggestion needed
   if (v.title && v.title.trim()) return false;
-  const name = cleanDisplayTitle(v.file);
+  const name = cleanDisplayTitle(recordingBasename(v.file));
   if (name.includes('_')) return true;
   if (/version/i.test(name)) return true;
   if (/\.(mp4|mkv|mov|avi|ts|flv)/i.test(name)) return true;

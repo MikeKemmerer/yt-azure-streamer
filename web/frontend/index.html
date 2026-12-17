@@ -250,6 +250,11 @@
             <p class="hint" id="recording-backups-help">Optional. Enter up to three paths, one per line, in the order to try them.</p>
             <textarea id="recording-backups" name="localBackups" rows="3" maxlength="3074" autocapitalize="none"
               spellcheck="false" aria-describedby="recording-backups-help"></textarea>
+            <label class="checkbox-label" for="recording-subdirectories">
+              <input id="recording-subdirectories" name="includeSubdirectories" type="checkbox"
+                aria-describedby="recording-subdirectories-help"> Include subfolders
+            </label>
+            <p class="hint" id="recording-subdirectories-help">Applies to local recording folders and local backups only.</p>
             <label class="checkbox-label" id="recording-blob-backup-option">
               <input id="recording-blob-backup" name="blobBackup" type="checkbox" aria-describedby="recording-blob-backup-help">
               Use Azure Blob last

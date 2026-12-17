@@ -643,6 +643,7 @@ async function testStorageRoutesScopePlaylistToSelectedLibrary() {
     child_process: {
       execFileSync(command, args) {
         calls.push([command, Array.from(args)]);
+        if (command === 'python3' && args[1] === 'storage-list') return '["2025/same.mp4","2026/same.mp4"]';
         return command === 'python3' ? JSON.stringify(config) : '';
       }
     }
@@ -662,12 +663,40 @@ async function testStorageRoutesScopePlaylistToSelectedLibrary() {
   assert.strictEqual((await get('/api/recording-storage')).body.directory, config.directory);
   const change = await invokeRoute(handler, 'POST', '/api/recording-storage',
     { storageId: id, source: 'local', localDirectory: config.directory,
-      localBackups: ['/mnt/disk2/sermons', '/mnt/disk3/sermons'], blobBackup: true });
+      localBackups: ['/mnt/disk2/sermons', '/mnt/disk3/sermons'], blobBackup: true, includeSubdirectories: true });
   assert.strictEqual(change.status, 200);
   const selectCall = calls.find(([command, args]) => command === 'python3' && args.includes('storage-select'));
-  assert.deepStrictEqual(selectCall[1].slice(-3), [
-    '--backup-directory=/mnt/disk2/sermons', '--backup-directory=/mnt/disk3/sermons', '--blob-backup'
+  assert.deepStrictEqual(selectCall[1].slice(-4), [
+    '--backup-directory=/mnt/disk2/sermons', '--backup-directory=/mnt/disk3/sermons', '--blob-backup',
+    '--include-subdirectories'
   ]);
+  files.set(file, JSON.stringify({ ...config, includeSubdirectories: true }));
+  const recursive = (await get('/api/videos')).body;
+  assert.strictEqual(recursive.storageId, `${id}:recursive`);
+  assert.deepStrictEqual(recursive.videos.map(video => video.file), ['2025/same.mp4', '2026/same.mp4']);
+  assert.strictEqual((await save(id)).status, 409, 'an edit from the old scan scope must be rejected');
+  const nested = await invokeRoute(handler, 'PUT', '/api/videos', {
+    storageId: recursive.storageId, applyToLive: false,
+    videos: [{ file: '2026/same.mp4', title: 'Recent' }, { file: '2025/same.mp4', title: 'Earlier' }]
+  });
+  assert.strictEqual(nested.status, 200);
+  assert.deepStrictEqual((await get('/api/videos')).body.videos.map(video => video.title), ['Recent', 'Earlier']);
+  assert(calls.some(([command, args]) => command.endsWith('generate-playlist.sh') && args[0] === '--recursive'));
+  files.set('/run/streamer-control-state.json', JSON.stringify({
+    version: 1, session: 'session-one', revision: 3, ownerPid: 4242, ownerStart: '777',
+    videoDir: config.directory, current: { file: `${config.directory}/2025/same.mp4` },
+    upcoming: [{ file: `${config.directory}/2026/same.mp4`, ordinary: true }], actions: []
+  }));
+  const stat = Array(20).fill('0');
+  stat[0] = 'S';
+  stat[19] = '777';
+  files.set('/proc/4242/stat', `4242 (bash) ${stat.join(' ')}`);
+  const queue = await get('/api/streamer/queue');
+  assert.strictEqual(queue.body.items[0].file, '2026/same.mp4');
+  const queueNext = file => invokeRoute(handler, 'POST', '/api/streamer/queue',
+    { id: 'command-1', operation: 'next', session: 'session-one', revision: 3, file });
+  assert.strictEqual((await queueNext('2025/same.mp4')).status, 409);
+  assert.strictEqual((await queueNext('2026/same.mp4')).status, 202);
   files.set('/proc/self/mountinfo', '10 1 8:1 / / rw - ext4 /dev/sda1 rw\n');
   assert.strictEqual((await get('/api/videos')).status, 409, 'an unplugged drive is not an empty library');
   assert.strictEqual((await save(id)).status, 409);
@@ -685,6 +714,7 @@ async function testStorageBackupFormKeepsOrderAndRequiresAnExplicitSave() {
     recordingStorageForm: form, recordingStorage: { storageId: 'legacy' }, savingRecordingStorage: false,
     lastStreamerSnapshot: { state: 'inactive' }, playbackUnavailable: false,
     recordingLocalPath: { value: '/mnt/videos' }, recordingBackups: backups, recordingBlobBackup: { checked: true },
+    recordingSubdirectories: { checked: true },
     recordingStorageStatus: { focus() {} }, renderRecordingStorageControls() {}, setRecordingStorage() {},
     reloadRecordingPlaylist() {}, refreshStreamerStatus() {}, loadDiagnostics() {}, showStatus() {},
     api(url, opts) { sent.push({ url, body: JSON.parse(opts.body) }); }
@@ -693,7 +723,7 @@ async function testStorageBackupFormKeepsOrderAndRequiresAnExplicitSave() {
   await submit({ preventDefault() {} });
   assert.deepStrictEqual(sent[0], { url: '/api/recording-storage', body: {
     source: 'local', localDirectory: '/mnt/videos', storageId: 'legacy',
-    localBackups: ['/mnt/usb/sermons', '/mnt/archive'], blobBackup: true
+    localBackups: ['/mnt/usb/sermons', '/mnt/archive'], blobBackup: true, includeSubdirectories: true
   } });
   backups.value += '\n/mnt/backup3\n/mnt/backup4';
   await submit({ preventDefault() {} });

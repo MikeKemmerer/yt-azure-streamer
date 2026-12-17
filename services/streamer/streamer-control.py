@@ -136,6 +136,49 @@ def library_state_dir(etc, config):
     return etc if not config or config["id"] == "legacy" else etc / "recording-libraries" / config["id"]
 
 
+def recursive_library(config):
+    return bool(config and config["source"] == "local" and config.get("includeSubdirectories") is True)
+
+
+def valid_recording_path(name, recursive):
+    return (isinstance(name, str) and "\\" not in name
+            and not any(ord(char) < 32 for char in name)
+            and all(part not in ("", ".", "..") for part in name.split("/"))
+            and (recursive or "/" not in name)
+            and Path(name).suffix.lower() in RECORDING_EXTENSIONS)
+
+
+def recording_entries(directory, recursive=False):
+    root = Path(directory)
+    if not recursive:
+        with os.scandir(root) as entries:
+            for entry in entries:
+                if valid_recording_path(entry.name, False) and entry.is_file(follow_symlinks=False):
+                    yield entry.name, entry
+        return
+    metadata = root.stat()
+    visited = {(metadata.st_dev, metadata.st_ino)}
+    folders = [root]
+    scanned = 0
+    while folders:
+        with os.scandir(folders.pop()) as entries:
+            for entry in entries:
+                scanned += 1
+                if scanned > 10000:
+                    raise ValueError("Recording directory scan limit reached")
+                if "\\" in entry.name or any(ord(char) < 32 for char in entry.name):
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    child = entry.stat(follow_symlinks=False)
+                    identity = (child.st_dev, child.st_ino)
+                    if child.st_dev == metadata.st_dev and identity not in visited:
+                        visited.add(identity)
+                        folders.append(Path(entry.path))
+                elif (valid_recording_path(entry.name, False) and entry.is_file(follow_symlinks=False)
+                      and entry.stat(follow_symlinks=False).st_dev == metadata.st_dev):
+                    yield str(Path(entry.path).relative_to(root)), entry
+
+
 def media_mount(directory):
     mounts = []
     for line in Path("/proc/self/mountinfo").read_text().splitlines():
@@ -219,20 +262,22 @@ def check_library(config, *, mount_only=False, failed_file=None):
     directory = checked_media_directory(config)
     if mount_only:
         return
-    with os.scandir(directory) as entries:
-        if not any(Path(item.name).suffix.lower() in RECORDING_EXTENSIONS
-                   and item.is_file(follow_symlinks=False) and item.stat(follow_symlinks=False).st_size > 0
-                   for item in entries):
-            raise ValueError("No recordings are available in that location")
-    if failed_file and Path(failed_file).parent == directory:
+    recursive = recursive_library(config)
+    if not any(entry.stat(follow_symlinks=False).st_size > 0 for _, entry in recording_entries(directory, recursive)):
+        raise ValueError("No recordings are available in that location")
+    media = Path(failed_file) if failed_file else None
+    if (media and media.is_relative_to(directory)
+            and valid_recording_path(str(media.relative_to(directory)), recursive)
+            and media.resolve() == media):
         try:
-            with open(failed_file, "rb") as media:
-                media.read(1)
+            with media.open("rb") as source:
+                source.read(1)
         except FileNotFoundError:
             pass  # A single deleted file is not a storage outage.
 
 
-def select_storage(etc, run, source, local_directory, expected_id, local_backups=(), blob_backup=False):
+def select_storage(etc, run, source, local_directory, expected_id, local_backups=(), blob_backup=False,
+                   include_subdirectories=False):
     if (etc / "mode").read_text().strip() != "local":
         raise ValueError("Storage switching is available on on-premises installations only")
     with (run / "streamer-storage.lock").open("a") as lock:
@@ -242,7 +287,8 @@ def select_storage(etc, run, source, local_directory, expected_id, local_backups
         if state != "inactive":
             raise RuntimeError("Stop the streamer before changing recording storage")
         previous = storage_paths(etc)
-        if previous["id"] != expected_id:
+        storage_id = previous["id"] + (":recursive" if recursive_library(previous) else "")
+        if storage_id != expected_id:
             raise RuntimeError("Recording storage has changed; reload settings and try again")
         if len(local_backups) > MAX_LOCAL_BACKUPS or (source == "blob" and blob_backup):
             raise ValueError("Choose up to three local backups and enable Azure backup only for a local primary")
@@ -257,12 +303,13 @@ def select_storage(etc, run, source, local_directory, expected_id, local_backups
             backups.append(retained or library_descriptor(previous, "blob"))
         if len({item["directory"] for item in (primary, *backups)}) != 1 + len(backups):
             raise ValueError("Choose different directories for the primary and each backup")
-        check_library(primary)
+        check_library({**primary, "includeSubdirectories": include_subdirectories})
         for item in (primary, *backups):
             if item is not primary and item not in old_backups.values():
-                check_library(item)
+                check_library({**item, "includeSubdirectories": include_subdirectories})
             library_state_dir(etc, item).mkdir(parents=True, exist_ok=True, mode=0o750)
         config = {"version": 1, **primary, "primary": primary, "backups": backups,
+                  "includeSubdirectories": include_subdirectories,
                   "legacyDirectory": previous["legacyDirectory"], "blobDirectory": previous["blobDirectory"],
                   "localDirectory": primary["directory"] if source == "local" else previous["localDirectory"]}
         atomic_json(etc / STORAGE_CONFIG, config, durable=True)
@@ -479,6 +526,7 @@ class Controller:
         self.etc = Path(etc)
         self.storage = recording_storage(self.etc)
         self.library = library_state_dir(self.etc, self.storage)
+        self.recursive = recursive_library(self.storage)
         self.overlays = Path(overlays)
         self.state_file = self.run / "streamer-control-state.json"
         self.request_file = self.run / "streamer-control-request.json"
@@ -494,18 +542,20 @@ class Controller:
         value = read_json(self.resume_file, {})
         try:
             name, position = value["file"], value["position"]
-            if (value.get("version") != 1 or not isinstance(name, str)
-                    or Path(name).name != name or "\\" in name
-                    or "\n" in name or "\r" in name
+            if (value.get("version") != 1 or not valid_recording_path(name, self.recursive)
                     or value.get("videoDir") != str(Path(video_dir).resolve())
                     or isinstance(position, bool) or not isinstance(position, (int, float))
                     or not math.isfinite(position) or position < 0
                     or not isinstance(value.get("ordinary"), bool)):
                 return None
-            media = Path(video_dir) / name
-            if media.suffix.lower() not in (".mp4", ".mkv", ".mov", ".avi", ".ts", ".flv"):
+            directory = Path(video_dir)
+            media = directory / name
+            if media.resolve() != directory.resolve() / name:
                 return None
-            if not media.is_file() or media.stat().st_size != value["size"]:
+            metadata = media.stat()
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_size != value["size"]:
+                return None
+            if self.recursive and metadata.st_dev != directory.stat().st_dev:
                 return None
             duration = value.get("duration", 0)
             if not isinstance(duration, (int, float)) or not math.isfinite(duration) or duration < 0:
@@ -542,20 +592,24 @@ class Controller:
             if duration and position >= duration - 1:
                 return False
             try:
-                size = Path(current["file"]).stat().st_size
+                media = Path(current["file"])
+                relative = str(media.relative_to(state["videoDir"]))
+                if not valid_recording_path(relative, self.recursive):
+                    return False
+                size = media.stat().st_size
                 previous = read_json(self.resume_file, {}) or {}
                 if not isinstance(previous, dict):
                     previous = {}
                 if previous.get("generation") == generation and previous.get("position", 0) > position:
                     return False
                 atomic_json(self.resume_file, {
-                    "version": 1, "file": Path(current["file"]).name, "size": size,
+                    "version": 1, "file": relative, "size": size,
                     "videoDir": str(Path(state["videoDir"]).resolve()),
                     "ordinary": current.get("ordinary", True), "position": position,
                     "duration": duration, "generation": generation, "at": at,
                 }, durable=True)
                 return True
-            except (OSError, KeyError, TypeError):
+            except (OSError, KeyError, TypeError, ValueError):
                 return False
 
     def discard_resume(self):
@@ -597,10 +651,7 @@ class Controller:
     def available(self, state):
         if self.storage:
             checked_media_directory(self.storage)
-        with os.scandir(state["videoDir"]) as entries:
-            return {entry.name: entry.path for entry in entries
-                    if Path(entry.name).suffix.lower() in RECORDING_EXTENSIONS
-                    and "\n" not in entry.name and "\r" not in entry.name and entry.is_file()}
+        return {name: entry.path for name, entry in recording_entries(state["videoDir"], self.recursive)}
 
     def save(self, state):
         state["updatedAt"] = time.time()
@@ -623,8 +674,8 @@ class Controller:
             for item in videos if isinstance(item, dict)
             and isinstance(item.get("file"), str) and isinstance(item.get("title", ""), str)
         }
-        filename = Path(state["upcoming"][0]["file"]).name if state["upcoming"] else ""
-        title = display_title(titles.get(filename) or filename)
+        filename = str(Path(state["upcoming"][0]["file"]).relative_to(state["videoDir"])) if state["upcoming"] else ""
+        title = display_title(titles.get(filename) or Path(filename).name)
         text = f"Up Next: {title}" if title else ""
         for name, width, lines in (("streamer-upnext.txt", 55, 2), ("streamer-upnext-portrait.txt", 40, 3)):
             wrapped = wrap_overlay(text, width, lines)
@@ -922,7 +973,9 @@ class Controller:
                           "available": sorted(available), "file": str(media)}
                 atomic_json(self.prefetch_file, warmed)
                 metadata = media.stat()
-                if media.parent != Path(state["videoDir"]) or not 0 < metadata.st_size <= PREFETCH_MAX_BYTES:
+                if (not media.is_relative_to(state["videoDir"]) or
+                        not valid_recording_path(str(media.relative_to(state["videoDir"])), self.recursive) or
+                        not 0 < metadata.st_size <= PREFETCH_MAX_BYTES):
                     return
                 # Opening a BlobFuse2 file-cache input warms the full blob without decoding it.
                 with media.open("rb") as source:
@@ -994,7 +1047,7 @@ class Controller:
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("operation", choices=("init", "command", "lock-next", "prepare", "launched", "confirm", "encoder-failed", "next", "lookahead", "prefetch", "overlay", "telemetry", "wrap", "title", "checkpoint", "complete", "offset", "interstitial-library", "storage-info", "storage-select", "storage-current", "storage-check", "storage-probe"))
+    parser.add_argument("operation", choices=("init", "command", "lock-next", "prepare", "launched", "confirm", "encoder-failed", "next", "lookahead", "prefetch", "overlay", "telemetry", "wrap", "title", "checkpoint", "complete", "offset", "interstitial-library", "storage-info", "storage-select", "storage-current", "storage-check", "storage-probe", "storage-list"))
     parser.add_argument("--text", default="")
     parser.add_argument("--width", type=int, default=40)
     parser.add_argument("--lines", type=int, choices=(2, 3), default=3)
@@ -1012,6 +1065,7 @@ def main():
     parser.add_argument("--local-directory")
     parser.add_argument("--backup-directory", action="append", default=[])
     parser.add_argument("--blob-backup", action="store_true")
+    parser.add_argument("--include-subdirectories", action="store_true")
     parser.add_argument("--failed-file")
     parser.add_argument("--mount-only", action="store_true")
     parser.add_argument("--generation")
@@ -1027,9 +1081,12 @@ def main():
             run = Path(args.run)
             if args.operation == "storage-select":
                 print(json.dumps(select_storage(args.etc, run, args.storage_source, args.local_directory,
-                                                args.storage_id, args.backup_directory, args.blob_backup)))
+                                                args.storage_id, args.backup_directory, args.blob_backup,
+                                                args.include_subdirectories)))
             elif args.operation == "storage-info":
                 print(json.dumps(storage_paths(args.etc)))
+            elif args.operation == "storage-list":
+                print(json.dumps([name for name, _ in recording_entries(args.video_dir, args.include_subdirectories)]))
             elif args.operation == "storage-check":
                 config = recording_storage(args.etc)
                 if config and probe_library(args.etc, run, config["id"], mount_only=True) == "unavailable":
@@ -1045,7 +1102,8 @@ def main():
                         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     except BlockingIOError:
                         raise ValueError("A previous recording storage probe did not finish") from None
-                    check_library(candidate, failed_file=args.failed_file, mount_only=args.mount_only)
+                    check_library({**candidate, "includeSubdirectories": config.get("includeSubdirectories")},
+                                  failed_file=args.failed_file, mount_only=args.mount_only)
             else:
                 with (run / "streamer-storage.lock").open("a") as lock:
                     fcntl.flock(lock, fcntl.LOCK_EX)
@@ -1055,6 +1113,7 @@ def main():
                     print(config["directory"] if config else args.video_dir)
                     print(library_state_dir(args.etc, config))
                     print(len(config.get("backups", [])) if config else 0)
+                    print(int(recursive_library(config)))
         except RuntimeError as err:
             print(str(err), file=sys.stderr)
             sys.exit(3)

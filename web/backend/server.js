@@ -81,17 +81,26 @@ function getVideoDir() {
   return '/mnt/blobfuse2';
 }
 
+function recursiveStorage(config) {
+  return config?.source === 'local' && config.includeSubdirectories === true;
+}
+
+function recordingStorageId(config) {
+  return (config?.id ?? 'legacy') + (recursiveStorage(config) ? ':recursive' : '');
+}
+
 function recordingLibrary() {
   const configured = readMode() === 'local' && fs.existsSync(STORAGE_CONFIG);
   const config = configured ? readJsonFile(STORAGE_CONFIG) : null;
   const invalid = configured && (!config || !/^(?:legacy|[0-9a-f]{64})$/.test(config.id) ||
     !['local', 'blob'].includes(config.source) ||
     !['directory', 'mount', 'fsType', 'mountSource'].every(key => typeof config[key] === 'string'));
-  if (invalid) return { invalid: true, id: null, directory: null };
+  if (invalid) return { invalid: true, id: null, storageId: null, directory: null };
   const id = config?.id ?? 'legacy';
   const root = id === 'legacy' ? '/etc/yt' : path.posix.join('/etc/yt/recording-libraries', id);
   return {
-    id, config, directory: config?.directory ?? getVideoDir(),
+    id, config, storageId: recordingStorageId(config), recursive: recursiveStorage(config),
+    directory: config?.directory ?? getVideoDir(),
     playlist: `${root}/playlist.txt`, playlistConfig: `${root}/playlist-config.json`,
     bookmark: `${root}/playlist-state.json`
   };
@@ -122,7 +131,7 @@ function requireRecordingMount(library) {
 }
 
 function requireLibraryId(library, id) {
-  if ((library.config || id !== undefined) && id !== library.id) {
+  if ((library.config || id !== undefined) && id !== library.storageId) {
     throw Object.assign(new Error('Recording storage changed. Reload the library before making changes.'), { status: 409 });
   }
 }
@@ -380,6 +389,11 @@ function selectManualOutputs(streams) {
 function listVideoFiles(library = recordingLibrary()) {
   requireRecordingMount(library);
   try {
+    if (library.recursive) {
+      return JSON.parse(execFileSync('python3', [
+        streamerControlHelper(), 'storage-list', '--video-dir', library.directory, '--include-subdirectories'
+      ], { timeout: 8000, maxBuffer: 8 * 1024 * 1024 })).sort();
+    }
     return fs.readdirSync(library.directory)
       .filter(f => {
         const ext = path.extname(f).toLowerCase();
@@ -407,16 +421,17 @@ function writePlaylistConfig(cfg, library) {
 const VALID_RESOLUTIONS = ['144p', '240p', '360p', '480p', '720p', '1080p', '1440p', '2160p'];
 
 function readPlaylistOrder() {
-  // Parse the ffmpeg concat playlist file into an array of basenames
+  // Parse the ffmpeg concat playlist file into recording IDs.
   // ffmpeg concat format escapes single quotes as: '\''
   try {
-    const raw = fs.readFileSync(recordingLibrary().playlist, 'utf8');
+    const library = recordingLibrary();
+    const raw = fs.readFileSync(library.playlist, 'utf8');
     return raw.split('\n')
       .filter(l => l.startsWith("file '"))
       .map(l => {
         const unquoted = l.replace(/^file '/, '').replace(/'$/, '');
         const unescaped = unquoted.replace(/'\\''/g, "'");
-        return path.basename(unescaped);
+        return recordingFileId(unescaped, library);
       });
   } catch { return []; }
 }
@@ -430,8 +445,17 @@ function readPlaybackState() {
 function readRuntimePlaylist() {
   try {
     const playlist = JSON.parse(fs.readFileSync(RUNTIME_PLAYLIST_FILE, 'utf8'));
-    return Array.isArray(playlist) ? playlist.map(file => path.basename(file)) : [];
+    const library = recordingLibrary();
+    return Array.isArray(playlist) ? playlist.map(file => recordingFileId(file, library)) : [];
   } catch { return []; }
+}
+
+function recordingFileId(file, library) {
+  if (library.recursive && path.posix.isAbsolute(file)) {
+    const relative = path.posix.relative(library.directory, file);
+    if (relative && relative !== '..' && !relative.startsWith('../')) return relative;
+  }
+  return path.posix.basename(file);
 }
 
 function moveVideoNext(videos, targetFile, referenceFile) {
@@ -519,11 +543,12 @@ function syncActivePlaylist(videos) {
   }
 
   const now = readNowPlaying();
-  const currentFile = now ? path.basename(now.file || '') : '';
+  const library = recordingLibrary();
+  const currentFile = now ? recordingFileId(now.file || '', library) : '';
   if (!currentFile) return { updated: false, pending: true, nextFile: null };
 
   const runtimePlaylist = buildRuntimePlaylist(readPlaylistOrder(), currentFile);
-  const runtimePaths = runtimePlaylist.map(file => path.join(recordingLibrary().directory, file));
+  const runtimePaths = runtimePlaylist.map(file => path.posix.join(library.directory, file));
   writeAtomic(RUNTIME_PLAYLIST_FILE, JSON.stringify(runtimePaths) + '\n');
 
   const currentIndex = runtimePlaylist.indexOf(currentFile);
@@ -531,22 +556,22 @@ function syncActivePlaylist(videos) {
     ? runtimePlaylist[(currentIndex + 1) % runtimePlaylist.length]
     : runtimePlaylist[0] || null;
   const titleMap = new Map(videos.filter(video => video.title).map(video => [video.file, video.title]));
-  const displayTitle = nextFile
-    ? displayTitle(titleMap.get(nextFile) || nextFile)
+  const nextTitle = nextFile
+    ? displayTitle(titleMap.get(nextFile) || path.posix.basename(nextFile))
     : '';
-  const overlayText = displayTitle ? `Up Next: ${displayTitle}` : '';
+  const overlayText = nextTitle ? `Up Next: ${nextTitle}` : '';
   writeAtomic(UPNEXT_FILE, wrapOverlayText(overlayText, 55));
   writeAtomic(PORT_UPNEXT_FILE, wrapOverlayText(overlayText, 40, 3));
 
   return { updated: true, pending: false, nextFile };
 }
 
-function buildPlaybackPosition(active, playlist, state, now) {
+function buildPlaybackPosition(active, playlist, state, now, fileId = path.basename) {
   const position = { nowPlaying: null, upNext: [] };
   if (playlist.length === 0) return position;
 
   if (active) {
-    const nowFile = now ? path.basename(now.file || '') : null;
+    const nowFile = now ? fileId(now.file || '') : null;
     const nowIdx = nowFile ? playlist.indexOf(nowFile) : -1;
     if (nowIdx >= 0) {
       position.nowPlaying = playlist[nowIdx];
@@ -565,7 +590,7 @@ function buildPlaybackPosition(active, playlist, state, now) {
   }
 
   const lastIdx = state ? state.index : -1;
-  const lastFile = state ? path.basename(state.file || '') : '';
+  const lastFile = state ? fileId(state.file || '') : '';
   let bookmarkIdx = -1;
   if (lastIdx >= 0 && lastIdx < playlist.length && playlist[lastIdx] === lastFile) {
     bookmarkIdx = lastIdx;
@@ -633,6 +658,8 @@ function readControlState() {
       !Array.isArray(state.upcoming) || state.upcoming.some(item => !item || typeof item.file !== 'string') ||
       !Array.isArray(state.actions) || state.actions.some(item => !item || typeof item.id !== 'string')) return null;
   if (!processMatches(state.ownerPid, state.ownerStart)) return null;
+  const library = recordingLibrary();
+  if (library.recursive && state.videoDir !== library.directory) return null;
   return state;
 }
 
@@ -735,32 +762,35 @@ function churchPauseScope(serviceState) {
 
 function streamerSnapshot(props, probe = false) {
   const library = recordingLibrary();
+  const fileId = file => recordingFileId(file, library);
   const active = props.ActiveState === 'active';
   const control = active ? readControlState() : null;
   const now = active ? readNowPlaying() : null;
   const runtime = active ? readRuntimePlaylist() : [];
   const saved = readPlaylistOrder();
   const position = buildPlaybackPosition(
-    active, runtime.length ? runtime : saved, readPlaybackState(), now
+    active, runtime.length ? runtime : saved, readPlaybackState(), now, fileId
   );
   if (control) {
-    position.nowPlaying = path.basename(control.current.file);
-    position.upNext = control.upcoming.slice(0, 5).map(item => path.basename(item.file));
+    position.nowPlaying = fileId(control.current.file);
+    position.upNext = control.upcoming.slice(0, 5).map(item => fileId(item.file));
   }
   const cfg = readPlaylistConfig();
   const titles = new Map((cfg && Array.isArray(cfg.videos) ? cfg.videos : [])
     .filter(video => video && video.title).map(video => [video.file, video.title]));
-  const displayName = filename => displayTitle(titles.get(filename) || filename);
+  const displayName = filename => displayTitle(titles.get(filename) || path.posix.basename(filename));
+  const queueName = filename => filename.includes('/')
+    ? `${displayName(filename)} · ${path.posix.dirname(filename)}` : displayName(filename);
   const entered = new Date(props.ActiveEnterTimestamp || '');
   const result = {
     active, state: props.ActiveState || 'unknown',
-    storageId: library.id,
+    storageId: library.storageId,
     uptimeSeconds: active && !isNaN(entered) ? Math.floor((Date.now() - entered.getTime()) / 1000) : null,
     nowFile: position.nowPlaying,
     nowPlaying: control?.current.interstitial ? `Interstitial: ${control.current.interstitial}` :
       position.nowPlaying ? displayName(position.nowPlaying) : null,
     upNext: (library.invalid ? [] : position.upNext).map(filename => ({
-      file: filename, name: displayName(filename),
+      file: filename, name: queueName(filename),
       duration: probe && (library.config?.source === 'local' || (!library.config && active)) ? probeDuration(path.join(library.directory, filename)) :
         durationCache.get(path.join(library.directory, filename)) || 0
     })),
@@ -775,9 +805,10 @@ function streamerSnapshot(props, probe = false) {
       ready: !!control, session: control ? control.session : null,
       revision: control ? control.revision : null,
       explicitEmpty: control ? control.explicitEmpty : false,
-      items: control ? control.upcoming.map(item => ({
-        file: path.basename(item.file), name: displayName(path.basename(item.file))
-      })) : [],
+      items: control ? control.upcoming.map(item => {
+        const file = fileId(item.file);
+        return { file, name: queueName(file) };
+      }) : [],
       actions: control ? control.actions : [],
       pending: active ? readJsonFile(CONTROL_REQUEST) : null
     }
@@ -790,7 +821,7 @@ function streamerSnapshot(props, probe = false) {
     });
     if (sample && sample.generation === control.current.generation &&
         Number.isFinite(sample.elapsed) && now && typeof now.file === 'string' &&
-        path.basename(now.file) === result.nowFile && now.duration) {
+        fileId(now.file) === result.nowFile && now.duration) {
       result.progress = {
         elapsed: Math.min(sample.elapsed + (Number.isFinite(now.offsetSeconds) ? now.offsetSeconds : 0), now.duration), duration: now.duration,
         measured: true, speed: sample.speed,
@@ -1025,12 +1056,14 @@ function refreshDiagnosticProbes() {
   const args = [helper, '--video-dir', library.directory, '--mode', readMode()];
   if (library.config) args.push('--recording-mount', library.config.mount, '--playlist-config', library.playlistConfig,
     '--recording-source', library.config.source);
+  if (library.recursive) args.push('--include-subdirectories');
   execFile('python3', args,
     { timeout: 11000, maxBuffer: 131072 }, (error, stdout) => {
       diagnosticProbeBusy = false;
       try {
         const value = JSON.parse(stdout);
-        diagnosticProbes = !error && Number.isFinite(value.observed_at) && library.id === recordingLibrary().id ? value : null;
+        diagnosticProbes = !error && Number.isFinite(value.observed_at) &&
+          library.storageId === recordingLibrary().storageId ? value : null;
       } catch { diagnosticProbes = null; }
     });
 }
@@ -1135,7 +1168,7 @@ const server = http.createServer(async (req, res) => {
           new Set(files).size !== files.length) {
         return jsonResponse(res, 400, { error: 'Queue must contain unique filenames' });
       }
-      const current = path.basename(state.current.file);
+      const current = recordingFileId(state.current.file, recordingLibrary());
       if (files.includes(current)) return jsonResponse(res, 409, { error: 'That video is already playing' });
       const available = new Set(listVideoFiles());
       if (files.some(file => !available.has(file) || /[\r\n]/.test(file))) {
@@ -1333,13 +1366,15 @@ const server = http.createServer(async (req, res) => {
              request.localDirectory.length > 1024 || /[\u0000-\u001f]/u.test(request.localDirectory))) ||
             !Array.isArray(backups) || backups.length > 3 ||
             backups.some(dir => typeof dir !== 'string' || dir.length > 1024 || /[\u0000-\u001f]/u.test(dir)) ||
-            (request.blobBackup !== undefined && typeof request.blobBackup !== 'boolean')) {
+            (request.blobBackup !== undefined && typeof request.blobBackup !== 'boolean') ||
+            (request.includeSubdirectories !== undefined && typeof request.includeSubdirectories !== 'boolean')) {
           return jsonResponse(res, 400, { error: 'Select a storage source and enter a valid local directory' });
         }
         args.push('--storage-source', request.source, `--storage-id=${request.storageId}`);
         if (request.source === 'local') args.push(`--local-directory=${request.localDirectory}`);
         for (const dir of backups) args.push(`--backup-directory=${dir}`);
         if (request.blobBackup) args.push('--blob-backup');
+        if (request.includeSubdirectories) args.push('--include-subdirectories');
       }
       let config;
       try {
@@ -1358,9 +1393,10 @@ const server = http.createServer(async (req, res) => {
       }
       return jsonResponse(res, 200, { source: config.primary?.source ?? config.source, directory: config.directory,
         activeSource: config.source, onBackup: !!config.primary && config.id !== config.primary.id,
-        localDirectory: config.localDirectory, blobDirectory: config.blobDirectory, storageId: config.id,
+        localDirectory: config.localDirectory, blobDirectory: config.blobDirectory, storageId: recordingStorageId(config),
         localBackups: (config.backups || []).filter(item => item.source === 'local').map(item => item.directory),
-        blobBackup: (config.backups || []).some(item => item.source === 'blob') });
+        blobBackup: (config.backups || []).some(item => item.source === 'blob'),
+        includeSubdirectories: config.includeSubdirectories === true });
     }
 
     // ─── GET /api/videos ───────────────────────────────────────────
@@ -1383,7 +1419,7 @@ const server = http.createServer(async (req, res) => {
       } else {
         videos = allFiles.map(f => ({ file: f, enabled: true, title: '' }));
       }
-      jsonResponse(res, 200, { videos, storageId: library.id, directory: library.directory });
+      jsonResponse(res, 200, { videos, storageId: library.storageId, directory: library.directory });
       return;
     }
 
@@ -1411,7 +1447,7 @@ const server = http.createServer(async (req, res) => {
         }
         const active = isStreamerActive();
         const reference = active ? readNowPlaying() : readPlaybackState();
-        const referenceFile = reference ? path.basename(reference.file || '') : '';
+        const referenceFile = reference ? recordingFileId(reference.file || '', library) : '';
         if (playNext === referenceFile) {
           return jsonResponse(res, 409, { error: 'That video is already playing' });
         }
@@ -1422,7 +1458,9 @@ const server = http.createServer(async (req, res) => {
 
       // Regenerate the ffmpeg playlist immediately
       try {
-        execFileSync('/usr/local/bin/generate-playlist.sh', [library.directory, library.playlist, library.playlistConfig], { timeout: 15000 });
+        const args = [library.directory, library.playlist, library.playlistConfig];
+        if (library.recursive) args.unshift('--recursive');
+        execFileSync('/usr/local/bin/generate-playlist.sh', args, { timeout: 15000 });
       } catch {
         return jsonResponse(res, 500, { error: 'Playlist was saved but could not be regenerated' });
       }

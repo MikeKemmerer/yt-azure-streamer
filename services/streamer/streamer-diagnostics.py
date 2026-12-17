@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import re
+import runpy
 import stat
 import subprocess
 import sys
@@ -65,7 +66,7 @@ def expiry_info(text, now):
         return {"severity": "unknown", "reason": "Blob SAS expiry is missing or invalid", "mode": "sas"}
 
 
-def storage_probe(root, run, directory, interstitial=False, playlist_config=None):
+def storage_probe(root, run, directory, interstitial=False, playlist_config=None, recursive=False):
     kind = "Interstitial" if interstitial else "Recording"
     failure = "warn" if interstitial else "error"
     extensions = {".mp4"} if interstitial else RECORDING_EXTENSIONS
@@ -77,14 +78,22 @@ def storage_probe(root, run, directory, interstitial=False, playlist_config=None
         except BlockingIOError:
             return {"severity": "unknown", "reason": f"Previous {kind.lower()} storage probe has not finished"}
         files = {}
-        with os.scandir(directory) as entries:
-            for index, item in enumerate(entries):
-                if index >= 10000:
-                    return {"severity": "unknown", "reason": "Storage listing limit reached"}
-                if Path(item.name).suffix.lower() in extensions and item.is_file(follow_symlinks=False):
-                    metadata = item.stat(follow_symlinks=False)
-                    if stat.S_ISREG(metadata.st_mode):
-                        files[item.name] = metadata.st_size
+        if recursive and not interstitial:
+            recording_entries = runpy.run_path(str(Path(__file__).with_name("streamer-control.py")))["recording_entries"]
+            try:
+                files = {name: entry.stat(follow_symlinks=False).st_size
+                         for name, entry in recording_entries(directory, True)}
+            except ValueError:
+                return {"severity": "unknown", "reason": "Storage listing limit reached"}
+        else:
+            with os.scandir(directory) as entries:
+                for index, item in enumerate(entries):
+                    if index >= 10000:
+                        return {"severity": "unknown", "reason": "Storage listing limit reached"}
+                    if Path(item.name).suffix.lower() in extensions and item.is_file(follow_symlinks=False):
+                        metadata = item.stat(follow_symlinks=False)
+                        if stat.S_ISREG(metadata.st_mode):
+                            files[item.name] = metadata.st_size
         if not files:
             if interstitial:
                 return {"severity": "ok", "reason": "Interstitial storage is accessible; no MP4 files listed",
@@ -114,7 +123,7 @@ def mounted_paths():
             for line in Path("/proc/self/mountinfo").read_text().splitlines()}
 
 
-def collect_storage(root, run, directory, interstitial=False, playlist_config=None):
+def collect_storage(root, run, directory, interstitial=False, playlist_config=None, recursive=False):
     kind = "Interstitial" if interstitial else "Recording"
     option = "--interstitial-worker" if interstitial else "--storage-worker"
     try:
@@ -122,6 +131,8 @@ def collect_storage(root, run, directory, interstitial=False, playlist_config=No
                    "--root", str(root), "--run", str(run), "--video-dir", directory]
         if playlist_config:
             command.extend(("--playlist-config", str(playlist_config)))
+        if recursive:
+            command.append("--include-subdirectories")
         worker = subprocess.Popen(command,
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         try:
@@ -140,7 +151,7 @@ def collect_storage(root, run, directory, interstitial=False, playlist_config=No
 
 
 def collect(root, run, directory, mode, interstitial_dir=INTERSTITIAL_DIR, *,
-            playlist_config=None, recording_mount=None, recording_source=None):
+            playlist_config=None, recording_mount=None, recording_source=None, recursive=False):
     now = time.time()
     result = {"observed_at": now}
     units = ["streamer.service", "scheduler.service", "web-backend.service", "caddy.service"]
@@ -184,7 +195,8 @@ def collect(root, run, directory, mode, interstitial_dir=INTERSTITIAL_DIR, *,
         result["storage_mount"] = {"mounted": mounted, "required": recording_required}
         result["storage"] = ({"severity": "error", "reason": "Recording mount is absent"}
                              if recording_required and not mounted else
-                             collect_storage(root, run, directory, playlist_config=playlist_config))
+                             collect_storage(root, run, directory, playlist_config=playlist_config,
+                                             recursive=recursive and recording_source == "local"))
     interstitial_required = (root / "blobfuse2/interstitials.yaml").exists()
     interstitial_mounted = mounts is not None and interstitial_dir in mounts
     settings = read_json(root / "interstitials.json")
@@ -240,17 +252,20 @@ def main():
     parser.add_argument("--playlist-config", type=Path)
     parser.add_argument("--recording-mount")
     parser.add_argument("--recording-source", choices=("local", "blob"))
+    parser.add_argument("--include-subdirectories", action="store_true")
     args = parser.parse_args()
     try:
         if args.storage_worker or args.interstitial_worker:
             try:
-                data = storage_probe(args.root, args.run, args.video_dir, args.interstitial_worker, args.playlist_config)
+                data = storage_probe(args.root, args.run, args.video_dir, args.interstitial_worker,
+                                     args.playlist_config, args.include_subdirectories)
             except OSError:
                 data = ({"severity": "warn", "reason": "Interstitial listing or metadata check failed"}
                         if args.interstitial_worker else {"severity": "error", "reason": "Recording listing or metadata check failed"})
         else:
             data = collect(args.root, args.run, args.video_dir, args.mode, playlist_config=args.playlist_config,
-                           recording_mount=args.recording_mount, recording_source=args.recording_source)
+                           recording_mount=args.recording_mount, recording_source=args.recording_source,
+                           recursive=args.include_subdirectories)
     except Exception:
         data = {"severity": "unknown", "reason": "Diagnostic probe failed"}
     print(json.dumps(data))

@@ -43,6 +43,7 @@ if [[ ! -f "$CONTROL_HELPER" ]]; then
 fi
 CONTROL_COMMAND=(python3 "$CONTROL_HELPER")
 RECORDING_BACKUPS=0
+RECORDING_RECURSIVE=0
 load_recording_storage() {
   local selection
   local -a RECORDING_PATHS
@@ -52,6 +53,7 @@ load_recording_storage() {
   PLAYLIST="${RECORDING_PATHS[1]}/playlist.txt"
   STATE_FILE="${RECORDING_PATHS[1]}/playlist-state.json"
   RECORDING_BACKUPS="${RECORDING_PATHS[2]}"
+  RECORDING_RECURSIVE="${RECORDING_PATHS[3]}"
   PLAYLIST_CONFIG="${RECORDING_PATHS[1]}/playlist-config.json"
 }
 if [[ "$MODE" == local ]]; then
@@ -344,8 +346,11 @@ fi
 # --- Generate playlist ---
 prepare_library() {
   local saved_index saved_file index
+  local -a options=()
   local -a bookmark
-  bash /usr/local/bin/generate-playlist.sh $SHUFFLE_FLAG "$VIDEO_DIR" "$PLAYLIST" "$PLAYLIST_CONFIG" || return 1
+  if [[ -n "$SHUFFLE_FLAG" ]]; then options+=("$SHUFFLE_FLAG"); fi
+  if [[ "$RECORDING_RECURSIVE" == 1 ]]; then options+=(--recursive); fi
+  bash /usr/local/bin/generate-playlist.sh "${options[@]}" "$VIDEO_DIR" "$PLAYLIST" "$PLAYLIST_CONFIG" || return 1
   # Unescape ffmpeg concat quoting so bookmarks match the actual paths.
   mapfile -t VIDEOS < <(grep "^file " "$PLAYLIST" | sed "s/^file '//;s/'$//" | sed "s/'\\\\''/'/g")
   NUM_VIDEOS=${#VIDEOS[@]}
@@ -419,7 +424,7 @@ try:
             print(v['title'])
             break
 except: pass
-" "$BASENAME" "$PLAYLIST_CONFIG" 2>/dev/null || true)
+" "${VIDEO#"${VIDEO_DIR%/}/"}" "$PLAYLIST_CONFIG" 2>/dev/null || true)
   if [[ -n "$CUSTOM_TITLE" ]]; then
     TITLE="$CUSTOM_TITLE"
   fi
@@ -505,7 +510,7 @@ try:
             print(v['title'])
             break
 except: pass
-" "$NEXT_BASENAME" "$PLAYLIST_CONFIG" 2>/dev/null || true)
+" "${VIDEOS[$NEXT_INDEX]#"${VIDEO_DIR%/}/"}" "$PLAYLIST_CONFIG" 2>/dev/null || true)
   if [[ -n "$NEXT_CUSTOM" ]]; then
     NEXT_DISPLAY="$NEXT_CUSTOM"
   fi
